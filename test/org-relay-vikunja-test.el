@@ -692,8 +692,11 @@ GET-CALLS returns chronological call plists for `org-relay-test-calls-p'."
                                 :id 47 :title "API" :parent-project-id 23)
                                (org-relay-vikunja-test--project-obj
                                 :id 88 :title "Old" :parent-project-id 0
-                                :is-archived t))
-                         :page 2 :per-page 2 :total 4 :total-pages 2))
+                                :is-archived t)
+                               ;; Vikunja returns saved filters as negative-ID pseudo-projects.
+                               (org-relay-vikunja-test--project-obj
+                                :id -2 :title "Mine" :parent-project-id 0))
+                         :page 2 :per-page 2 :total 5 :total-pages 2))
                      (_ (error "Unexpected page %S" page))))))))
        (containers (org-relay-backend-list-containers backend)))
     (should (equal containers

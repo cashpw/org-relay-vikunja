@@ -623,8 +623,8 @@ missing labels via `POST /api/v2/labels', and writes via
         (let ((id (gethash "id" proj))
               (title (or (gethash "title" proj) ""))
               (parent-id (gethash "parent_project_id" proj)))
-          (when id
-            (push (list :id (format "%s" id)
+          (when (and (integerp id) (> id 0))
+            (push (list :id (number-to-string id)
                         :name title
                         :parent-id (when (and (integerp parent-id)
                                               (> parent-id 0))

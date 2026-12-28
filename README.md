@@ -16,8 +16,7 @@
 
 Install `org-relay` and `org-relay-vikunja`, then register a Vikunja source
 after `org-relay` loads. The example below uses Org's default alphabetical
-priorities (`A`, `B`, `C`) and mirrors your Vikunja project tree under
-`~/org/vikunja.org`:
+priorities (`A`, `B`, `C`):
 
 ```elisp
 (use-package org-relay-vikunja
@@ -29,21 +28,10 @@ priorities (`A`, `B`, `C`) and mirrors your Vikunja project tree under
     :name 'vikunja
     :backend (org-relay-vikunja-create
               :url "https://todo.example.com"
-              :token (lambda () (getenv "VIKUNJA_TOKEN"))
-              :filter "done = false"
-              :date-timezone "America/Los_Angeles")
-    :target (lambda (item ctx)
-              (list :file "~/org/vikunja.org"
-                    :outline-path (org-relay-container-path
-                                   (org-relay-item-container-id item) ctx)
-                    :create-missing t))
-    :default-container (lambda (entry ctx)
-                         (or (org-relay-container-by-path
-                              (org-relay-entry-outline-path entry) ctx)
-                             (org-relay-container-by-path '("Inbox") ctx)))
-    :map '(:priority ((5 . ?A) (4 . ?A) (3 . ?B) (2 . ?C) (1 . ?C))
-           :todo-read (("TODO" . :open) ("DONE" . :done))
-           :todo-write ((:open . "TODO") (:done . "DONE"))))))
+              :token (lambda () (getenv "VIKUNJA_TOKEN")))
+    :target "~/org/vikunja.org"
+    :default-container "Inbox"
+    :map '(:priority ((5 . ?A) (4 . ?A) (3 . ?B) (2 . ?C) (1 . ?C))))))
 ```
 
 Pass `:token` as a zero-argument function (reading `getenv`, `auth-source`, or a
@@ -54,6 +42,24 @@ Run `M-x org-relay-dry-run` to preview what would import or update before
 changing anything, then run `M-x org-relay-sync-all` to sync. See
 [`org-relay`](https://github.com/cashpw/org-relay) for the full command list
 and optional `org-trigger-hook` wiring.
+
+### Mirroring nested projects
+
+Replace `:target` and `:default-container` with functions to mirror your
+Vikunja project hierarchy as nested headings and push new Org headings into the
+matching project by outline path:
+
+```elisp
+:target (lambda (item ctx)
+          (list :file "~/org/vikunja.org"
+                :outline-path (org-relay-container-path
+                               (org-relay-item-container-id item) ctx)
+                :create-missing t))
+:default-container (lambda (entry ctx)
+                     (or (org-relay-container-by-path
+                          (org-relay-entry-outline-path entry) ctx)
+                         (org-relay-container-by-path '("Inbox") ctx)))
+```
 
 ### Mapping priorities
 

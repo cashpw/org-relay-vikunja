@@ -1,12 +1,16 @@
 # org-relay-vikunja
 
 `org-relay-vikunja` connects Vikunja to Org-mode through
-[`org-relay`](https://github.com/cashpw/org-relay) so you can view, edit,
-complete, and create Vikunja tasks directly in your Org files and Org Agenda.
-It mirrors nested Vikunja projects as nested Org headings, syncs labels with
-Org tags, and edits task descriptions as Markdown without disturbing untouched
-HTML formatting. Use Vikunja query filters to limit which tasks or projects
-sync.
+[`org-relay`](https://github.com/cashpw/org-relay) for two-way task sync.
+
+- View, edit, complete, and create Vikunja tasks inside your normal Org files
+  and Org Agenda while keeping mobile and shared project access
+- Mirror nested Vikunja projects as nested Org headings, and push new Org
+  headings back into the matching project by outline path
+- Sync Vikunja labels with Org tags, creating missing labels automatically when
+  you tag a task in Org
+- Edit task descriptions as Markdown without disturbing untouched HTML
+  formatting, and narrow what syncs with Vikunja query filters
 
 ## Usage
 

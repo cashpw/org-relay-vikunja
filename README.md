@@ -1,20 +1,28 @@
 # org-relay-vikunja
 
-Vikunja `/api/v2/` backend plugin for [`org-relay`](https://github.com/cashpw/org-relay).
-It syncs Org-mode TODO headings with Vikunja tasks using only `org-relay`'s
-public backend protocol and `plz` for HTTP transport.
+`org-relay-vikunja` connects Vikunja to Org-mode through
+[`org-relay`](https://github.com/cashpw/org-relay). View, edit, complete, and
+create Vikunja tasks in your Org files and Org Agenda with two-way sync.
 
-## Requirements
+## Why use `org-relay-vikunja`
 
-- GNU Emacs 29.1 or newer
-- Vikunja `>= 2.4.0` with `/api/v2/` enabled (verified against `v2.8.0`)
-- `org-relay` `>= 0.1.0`
-- `plz` `>= 0.9`
+- Keep Vikunja tasks alongside the rest of your Org Agenda while sharing
+  projects and mobile access through Vikunja
+- Mirror nested Vikunja projects as nested Org headings, and push new headings
+  into the matching project by outline path
+- Sync Vikunja labels with Org tags, creating missing labels automatically when
+  you tag a task in Org
+- Read and edit task descriptions as Markdown without disturbing HTML
+  formatting on untouched descriptions
+- Limit what syncs with Vikunja query filters, such as syncing only open tasks
+  or excluding noisy projects
 
-## Configuration
+## Usage
 
-Load `org-relay-vikunja` after `org-relay` and register a source with
-`org-relay-vikunja-create`:
+Install `org-relay` and `org-relay-vikunja`, then register a Vikunja source
+after `org-relay` loads. The example below uses Org's default alphabetical
+priorities (`A`, `B`, `C`) and mirrors your Vikunja project tree under
+`~/org/vikunja.org`:
 
 ```elisp
 (use-package org-relay-vikunja
@@ -25,7 +33,7 @@ Load `org-relay-vikunja` after `org-relay` and register a source with
    (org-relay-source-create
     :name 'vikunja
     :backend (org-relay-vikunja-create
-              :url "https://todo.cashpw.com"
+              :url "https://todo.example.com"
               :token (lambda () (getenv "VIKUNJA_TOKEN"))
               :filter "done = false"
               :date-timezone "America/Los_Angeles")
@@ -34,56 +42,70 @@ Load `org-relay-vikunja` after `org-relay` and register a source with
                     :outline-path (org-relay-container-path
                                    (org-relay-item-container-id item) ctx)
                     :create-missing t))
-    :default-container "Inbox"
-    :map '(:priority ((5 . 0) (4 . 1) (3 . 2) (2 . 3) (1 . 4))
-           :todo-read (("TODO" . :open) ("INPROGRESS" . :in-progress)
-                       ("DONE" . :done) ("CANCELLED" . :cancelled))
+    :default-container (lambda (entry ctx)
+                         (or (org-relay-container-by-path
+                              (org-relay-entry-outline-path entry) ctx)
+                             (org-relay-container-by-path '("Inbox") ctx)))
+    :map '(:priority ((5 . ?A) (4 . ?A) (3 . ?B) (2 . ?C) (1 . ?C))
+           :todo-read (("TODO" . :open) ("DONE" . :done))
            :todo-write ((:open . "TODO") (:done . "DONE"))))))
 ```
 
-Pass `:token` as a zero-argument function (for example reading `getenv`,
-`auth-source`, or `secret.el`) so the API token stays out of your Emacs init
-file and printed struct representations.
+Pass `:token` as a zero-argument function (reading `getenv`, `auth-source`, or a
+local secret file) so your API token stays out of your init file and printed
+struct values.
+
+Run `M-x org-relay-dry-run` to preview what would import or update before
+changing anything, then run `M-x org-relay-sync-all` to sync. See
+[`org-relay`](https://github.com/cashpw/org-relay) for the full command list
+and optional `org-trigger-hook` wiring.
 
 ### Mapping priorities
 
-Vikunja stores priority as integers `1` through `5` (higher is more urgent) and
-uses `0` for unset tasks (`org-relay-vikunja` maps `0` to `nil`). Org numeric
-priorities run in the opposite direction (`0` highest through `4` lowest), so
-invert them with `:map '(:priority ((5 . 0) (4 . 1) (3 . 2) (2 . 3) (1 . 4)))`,
-or map `5`/`4`/`3` to `?A`/`?B`/`?C` if you use letter priorities.
+Vikunja uses priorities `1` (lowest) through `5` (highest) and `0` when unset
+(`org-relay-vikunja` maps `0` to `nil`). The example above buckets those five
+levels onto Org's default `A`/`B`/`C` priorities without causing sync loops. If
+you configure Org for numeric priorities (`0` highest through `4` lowest), invert
+them with `:priority ((5 . 0) (4 . 1) (3 . 2) (2 . 3) (1 . 4))`.
 
 ### Backend options
 
-`org-relay-vikunja-create` accepts:
-
 | Option | Default | Behavior |
-| --- | --- | --- |
+| :--- | :--- | :--- |
 | `:url` | required | Base URL of your Vikunja instance (trailing slash stripped) |
 | `:token` | required | Bearer API token string or zero-argument function returning one |
 | `:filter` | `"done = false"` | Vikunja filter query; non-empty uses `:partial` pull, `nil` uses `:full` pull |
 | `:date-timezone` | `"UTC"` | Timezone where `00:00:00` maps to Org date-only timestamps |
 
-### Vikunja v2 notes
+## Requirements
+
+- GNU Emacs 29.1 or newer
+- Vikunja 2.4.0 or newer with `/api/v2/` enabled (verified against v2.8.0)
+- `org-relay` 0.1.0 or newer
+- `plz` 0.9 or newer
+
+## Implementation notes
 
 - Partial updates use `PATCH /api/v2/tasks/{id}` with
   `Content-Type: application/merge-patch+json; charset=utf-8` and `If-Match`
-  optimistic locking when an `ETag` is present.
-- `X-Vikunja-Format: markdown` is sent on `PATCH` only when `body` changed,
-  leaving untouched HTML descriptions intact on the server.
-- Dates are cleared by sending Go zero-time `0001-01-01T00:00:00Z`.
-- Labels synchronize via `PUT /api/v2/tasks/{id}/labels/bulk`, automatically
-  creating missing Vikunja labels and caching label IDs across a sync run.
+  optimistic locking whenever Vikunja returns an `ETag` header
+- `PATCH` requests send `X-Vikunja-Format: markdown` only when `body` changed,
+  leaving untouched HTML descriptions intact on the server
+- Clearing a date sends Go zero-time `0001-01-01T00:00:00Z`
+- Labels sync through `PUT /api/v2/tasks/{id}/labels/bulk`, caching label IDs
+  for each sync run and creating missing labels automatically
+- `org-relay-backend-list-containers` queries non-archived projects and skips
+  Vikunja's saved filters, which use negative IDs
 
 ## Development
 
-Run lint and offline ERT tests (no `plz` required on `load-path`):
+Run lint and offline ERT tests without `plz` on `load-path`:
 
 ```sh
 make check ORG_RELAY_DIR=../org-relay
 ```
 
-Run the full check including `package-lint` and the real-`plz` adapter tests:
+Run the full check with `package-lint` and the `plz` adapter tests:
 
 ```sh
 make check \

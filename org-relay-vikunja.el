@@ -140,8 +140,6 @@ Return nil for nil, empty, or Go zero-time values.  Return
 `(:date . \"YYYY-MM-DD\")' when the instant falls on 00:00:00 in
 DATE-TIMEZONE, otherwise `(:time . EPOCH)'."
   (when (and (stringp str)
-             (not (string-empty-p str))
-             (not (string-prefix-p "0001-01-01" str))
              (string-match org-relay-vikunja--rfc3339-regexp str))
     (let ((year (string-to-number (match-string 1 str)))
           (month (string-to-number (match-string 2 str)))
@@ -154,15 +152,14 @@ DATE-TIMEZONE, otherwise `(:time . EPOCH)'."
         (let* ((instant (encode-time
                          (list second minute hour day month year
                                nil -1 offset)))
-               (epoch (time-convert instant 'integer))
                (tz (org-relay-vikunja--normalize-zone date-timezone))
-               (dec (decode-time (seconds-to-time epoch) tz)))
+               (dec (decode-time instant tz)))
           (if (and (zerop (nth 0 dec))
                    (zerop (nth 1 dec))
                    (zerop (nth 2 dec)))
               (cons :date (format "%04d-%02d-%02d"
                                   (nth 5 dec) (nth 4 dec) (nth 3 dec)))
-            (cons :time epoch)))))))
+            (cons :time (time-convert instant 'integer))))))))
 
 (defun org-relay-vikunja--format-date (ts date-timezone)
   "Format canonical `org-relay' timestamp TS for Vikunja in DATE-TIMEZONE.
@@ -241,61 +238,31 @@ date-only parsing."
            (gethash "end_date" task) date-timezone)
      :body (when (and (stringp desc) (not (string-empty-p desc))) desc))))
 
-(defun org-relay-vikunja--item->payload (item fields date-timezone &optional for-create)
+(defun org-relay-vikunja--item->payload (item fields date-timezone)
   "Build a Vikunja JSON payload hash table from ITEM for FIELDS.
-DATE-TIMEZONE formats date values.  When FOR-CREATE is non-nil,
-emit fields appropriate for `POST /api/v2/projects/{project}/tasks'
-instead of a `PATCH' merge-patch restricted to FIELDS."
+DATE-TIMEZONE formats date values."
   (let ((ht (make-hash-table :test #'equal)))
-    (if for-create
-        (progn
-          (puthash "title" (or (org-relay-item-title item) "") ht)
-          (when-let* ((st (org-relay-item-status item)))
-            (puthash "done" (if (eq st :done) t :false) ht))
-          (when-let* ((prio (org-relay-item-priority item)))
-            (puthash "priority" prio ht))
-          (when-let* ((start (org-relay-item-start item)))
-            (puthash "start_date"
-                     (org-relay-vikunja--format-date start date-timezone) ht))
-          (when-let* ((due (org-relay-item-due item)))
-            (puthash "due_date"
-                     (org-relay-vikunja--format-date due date-timezone) ht))
-          (when-let* ((end (org-relay-item-end item)))
-            (puthash "end_date"
-                     (org-relay-vikunja--format-date end date-timezone) ht))
-          (when-let* ((body (org-relay-item-body item)))
-            (puthash "description" body ht)))
-      (dolist (field fields)
-        (pcase field
-          ('title
-           (puthash "title" (or (org-relay-item-title item) "") ht))
-          ('status
-           (puthash "done"
-                    (if (eq (org-relay-item-status item) :done) t :false) ht))
-          ('priority
-           (puthash "priority" (or (org-relay-item-priority item) 0) ht))
-          ('start
-           (puthash "start_date"
-                    (org-relay-vikunja--format-date
-                     (org-relay-item-start item) date-timezone)
-                    ht))
-          ('due
-           (puthash "due_date"
-                    (org-relay-vikunja--format-date
-                     (org-relay-item-due item) date-timezone)
-                    ht))
-          ('end
-           (puthash "end_date"
-                    (org-relay-vikunja--format-date
-                     (org-relay-item-end item) date-timezone)
-                    ht))
-          ('body
-           (puthash "description" (or (org-relay-item-body item) "") ht))
-          ('container-id
-           (puthash "project_id"
-                    (org-relay-vikunja--parse-int-id
-                     (org-relay-item-container-id item) 'container-id)
-                    ht)))))
+    (dolist (field fields)
+      (pcase field
+        ('title
+         (puthash "title" (or (org-relay-item-title item) "") ht))
+        ('status
+         (puthash "done"
+                  (if (eq (org-relay-item-status item) :done) t :false) ht))
+        ('priority
+         (puthash "priority" (or (org-relay-item-priority item) 0) ht))
+        ((or 'start 'due 'end)
+         (puthash (format "%s_date" field)
+                  (org-relay-vikunja--format-date
+                   (org-relay-item-field item field) date-timezone)
+                  ht))
+        ('body
+         (puthash "description" (or (org-relay-item-body item) "") ht))
+        ('container-id
+         (puthash "project_id"
+                  (org-relay-vikunja--parse-int-id
+                   (org-relay-item-container-id item) 'container-id)
+                  ht))))
     ht))
 
 ;;; Section 4: HTTP transport, pagination, and label synchronization
@@ -316,31 +283,28 @@ Return `(:status INT :headers ALIST :body STRING)' or signal
                        (encode-coding-string body 'utf-8)
                      body)))
         (setq args (append args (list :body bytes :body-type 'binary)))))
-    (condition-case err
-        (let ((resp (apply #'plz method url args)))
-          (list :status (plz-response-status resp)
-                :headers (plz-response-headers resp)
-                :body (plz-response-body resp)))
-      (plz-error
-       (let* ((err-obj (cl-find-if #'plz-error-p (cdr err)))
-              (resp (and err-obj (plz-error-response err-obj))))
-         (if resp
-             (list :status (plz-response-status resp)
-                   :headers (plz-response-headers resp)
-                   :body (plz-response-body resp))
-           (let* ((curl-err (and err-obj (plz-error-curl-error err-obj)))
-                  (msg (or (and curl-err
-                                (format "curl error %s: %s"
-                                        (car curl-err) (cdr curl-err)))
-                           (and err-obj (plz-error-message err-obj))
-                           (error-message-string err))))
-             (signal 'org-relay-source-error
-                     (list (format "Vikunja HTTP transport error (%s %s): %s"
-                                   (upcase (symbol-name method)) url msg)
-                           :reason :transport
-                           :method method
-                           :url url
-                           :curl-error curl-err)))))))))
+    (let ((resp
+           (condition-case err
+               (apply #'plz method url args)
+             (plz-error
+              (let ((err-obj (cl-find-if #'plz-error-p (cdr err))))
+                (or (and err-obj (plz-error-response err-obj))
+                    (let* ((curl-err (and err-obj (plz-error-curl-error err-obj)))
+                           (msg (or (and curl-err
+                                         (format "curl error %s: %s"
+                                                 (car curl-err) (cdr curl-err)))
+                                    (and err-obj (plz-error-message err-obj))
+                                    (error-message-string err))))
+                      (signal 'org-relay-source-error
+                              (list (format "Vikunja HTTP transport error (%s %s): %s"
+                                            (upcase (symbol-name method)) url msg)
+                                    :reason :transport
+                                    :method method
+                                    :url url
+                                    :curl-error curl-err)))))))))
+      (list :status (plz-response-status resp)
+            :headers (plz-response-headers resp)
+            :body (plz-response-body resp)))))
 
 (defun org-relay-vikunja--resolve-token (backend)
   "Return trimmed bearer token string for BACKEND."
@@ -354,16 +318,7 @@ Return `(:status INT :headers ALIST :body STRING)' or signal
 
 (defun org-relay-vikunja--header (headers name)
   "Look up header NAME (a downcased symbol such as `etag') in HEADERS."
-  (let ((val (or (alist-get name headers)
-                 (let ((target (downcase (symbol-name name))))
-                   (cdr (cl-find-if
-                         (lambda (pair)
-                           (let ((k (car pair)))
-                             (string= target
-                                      (downcase (if (symbolp k)
-                                                    (symbol-name k)
-                                                  (format "%s" k))))))
-                         headers))))))
+  (let ((val (cdr (assoc-string name headers t))))
     (when (and (stringp val) (not (string-empty-p val)))
       val)))
 
@@ -385,21 +340,13 @@ Return `(:status INT :headers ALIST :body STRING)' or signal
 
 (defun org-relay-vikunja--extract-error-message (body)
   "Extract concise error message from HTTP error BODY."
-  (let* ((parsed (when (and (stringp body) (not (string-blank-p body)))
-                   (ignore-errors
-                     (json-parse-string body
-                                        :object-type 'hash-table
-                                        :array-type 'list
-                                        :null-object nil
-                                        :false-object :false))))
+  (let* ((parsed (ignore-errors (org-relay-vikunja--parse-json body)))
          (msg (and (hash-table-p parsed) (gethash "message" parsed))))
     (cond
      ((and (stringp msg) (not (string-blank-p msg))) msg)
      ((and (stringp body) (not (string-blank-p body)))
       (let ((trimmed (string-trim body)))
-        (if (> (length trimmed) 200)
-            (substring trimmed 0 200)
-          trimmed)))
+        (substring trimmed 0 (min (length trimmed) 200))))
      (t "No error details"))))
 
 (cl-defun org-relay-vikunja--request
@@ -440,17 +387,10 @@ signaling."
             :body resp-body
             :data (unless (= status 204)
                     (org-relay-vikunja--parse-json resp-body))))
-     ((memq status '(400 422))
-      (signal 'org-relay-item-error
-              (list (format "Vikunja rejected %s %s (%d): %s"
-                            (upcase (symbol-name method)) path status
-                            (org-relay-vikunja--extract-error-message resp-body))
-                    :status status
-                    :method method
-                    :path path
-                    :body resp-body)))
      (t
-      (signal 'org-relay-source-error
+      (signal (if (memq status '(400 422))
+                  'org-relay-item-error
+                'org-relay-source-error)
               (list (format "Vikunja HTTP error %S on %s %s: %s"
                             status (upcase (symbol-name method)) path
                             (org-relay-vikunja--extract-error-message resp-body))
@@ -480,22 +420,17 @@ QUERY is appended to pagination parameters on every page request."
                                         (number-to-string
                                          org-relay-vikunja--per-page)))
                             query)))
-             (data (plist-get resp :data)))
-        (cond
-         ((hash-table-p data)
-          (let ((items (gethash "items" data))
-                (total-pages (or (gethash "total_pages" data) 1)))
-            (dolist (it items)
-              (push it all-items))
-            (if (>= page total-pages)
-                (setq done t)
-              (setq page (1+ page)))))
-         ((listp data)
-          (dolist (it data)
-            (push it all-items))
-          (setq done t))
-         (t
-          (setq done t)))))
+             (data (plist-get resp :data))
+             (items (cond ((hash-table-p data) (gethash "items" data))
+                          ((listp data) data)))
+             (total-pages (if (hash-table-p data)
+                              (or (gethash "total_pages" data) 1)
+                            page)))
+        (dolist (it items)
+          (push it all-items))
+        (if (>= page total-pages)
+            (setq done t)
+          (setq page (1+ page)))))
     (nreverse all-items)))
 
 (defun org-relay-vikunja--ensure-label-cache (backend)
@@ -525,36 +460,29 @@ missing labels via `POST /api/v2/labels', and writes via
          (label-objs
           (if (null clean-tags)
               (vector)
-            (let ((cache (org-relay-vikunja--ensure-label-cache backend))
-                  (objs nil))
-              (dolist (tag clean-tags)
-                (let ((id (or (gethash tag cache)
-                              (let* ((body (let ((ht (make-hash-table :test #'equal)))
-                                             (puthash "title" tag ht)
-                                             ht))
-                                     (resp (org-relay-vikunja--request
-                                            backend 'post "/labels"
-                                            :payload body))
-                                     (created (plist-get resp :data))
-                                     (new-id (and (hash-table-p created)
-                                                  (gethash "id" created))))
-                                (unless (integerp new-id)
-                                  (signal 'org-relay-item-error
-                                          (list (format "Vikunja label create returned invalid id for `%s'" tag)
-                                                :reason :invalid-label-response)))
-                                (puthash tag new-id cache)
-                                new-id))))
-                  (let ((entry (make-hash-table :test #'equal)))
-                    (puthash "id" id entry)
-                    (push entry objs))))
-              (vconcat (nreverse objs)))))
-         (payload (let ((ht (make-hash-table :test #'equal)))
-                    (puthash "labels" label-objs ht)
-                    ht))
+            (let ((cache (org-relay-vikunja--ensure-label-cache backend)))
+              (vconcat
+               (mapcar
+                (lambda (tag)
+                  (let ((id (or (gethash tag cache)
+                                (let* ((resp (org-relay-vikunja--request
+                                              backend 'post "/labels"
+                                              :payload `((title . ,tag))))
+                                       (created (plist-get resp :data))
+                                       (new-id (and (hash-table-p created)
+                                                    (gethash "id" created))))
+                                  (unless (integerp new-id)
+                                    (signal 'org-relay-item-error
+                                            (list (format "Vikunja label create returned invalid id for `%s'" tag)
+                                                  :reason :invalid-label-response)))
+                                  (puthash tag new-id cache)
+                                  new-id))))
+                    `((id . ,id))))
+                clean-tags)))))
          (resp (org-relay-vikunja--request
                 backend 'put
                 (format "/tasks/%s/labels/bulk" (url-hexify-string task-id))
-                :payload payload
+                :payload `((labels . ,label-objs))
                 :allow-statuses '(404))))
     (if (= (plist-get resp :status) 404)
         :not-found
@@ -596,14 +524,14 @@ missing labels via `POST /api/v2/labels', and writes via
 
 (cl-defmethod org-relay-backend-create ((backend org-relay-vikunja) item)
   "Create ITEM in Vikunja BACKEND under ITEM's `container-id'."
-  (let* ((cid (org-relay-item-container-id item))
-         (project-id (if (and (stringp cid) (not (string-blank-p cid)))
-                         (org-relay-vikunja--parse-int-id cid 'container-id)
-                       (signal 'org-relay-item-error
-                               (list "Vikunja task creation requires a non-nil `container-id'"
-                                     :reason :missing-container))))
+  (let* ((project-id (org-relay-vikunja--parse-int-id
+                      (org-relay-item-container-id item) 'container-id))
          (tz (org-relay-vikunja-date-timezone backend))
-         (payload (org-relay-vikunja--item->payload item nil tz t))
+         (create-fields
+          (cons 'title
+                (cl-remove-if-not (lambda (f) (org-relay-item-field item f))
+                                  '(status priority start due end body))))
+         (payload (org-relay-vikunja--item->payload item create-fields tz))
          (resp (org-relay-vikunja--request
                 backend 'post
                 (format "/projects/%d/tasks" project-id)
@@ -625,62 +553,55 @@ missing labels via `POST /api/v2/labels', and writes via
 (cl-defmethod org-relay-backend-update
     ((backend org-relay-vikunja) item remote-item changed-fields)
   "Push CHANGED-FIELDS from ITEM onto REMOTE-ITEM in Vikunja BACKEND."
-  (let* ((remote-id (org-relay-item-remote-id remote-item))
-         (tz (org-relay-vikunja-date-timezone backend))
-         (tags-changed-p (memq 'tags changed-fields))
-         (patch-fields (remq 'tags changed-fields))
-         (saved (org-relay-item-copy remote-item))
-         (patched-p nil)
-         (abort-result nil))
-    (when patch-fields
-      (let ((payload (org-relay-vikunja--item->payload
-                      item patch-fields tz nil)))
-        (when (> (hash-table-count payload) 0)
-          (let* ((rev (org-relay-item-revision remote-item))
-                 (body-changed-p (memq 'body patch-fields))
-                 (headers (append
-                           (when (and (stringp rev) (not (string-empty-p rev)))
-                             (list (cons "If-Match" rev)))
-                           (when body-changed-p
-                             (list (cons "X-Vikunja-Format" "markdown")))))
-                 (resp (org-relay-vikunja--request
-                        backend 'patch
-                        (format "/tasks/%s" (url-hexify-string remote-id))
-                        :headers headers
-                        :payload payload
-                        :content-type "application/merge-patch+json; charset=utf-8"
-                        :allow-statuses '(404 412)))
-                 (status (plist-get resp :status)))
-            (cond
-             ((= status 412) (setq abort-result :conflict))
-             ((= status 404) (setq abort-result :not-found))
-             (t
-              (setq saved (org-relay-vikunja--task->item
-                           (plist-get resp :data)
-                           (org-relay-vikunja--header
-                            (plist-get resp :headers) 'etag)
-                           tz)
-                    patched-p t)
-              ;; Without `X-Vikunja-Format: markdown', PATCH returns HTML in
-              ;; `description'.  Keep REMOTE-ITEM's Markdown body so post-write
-              ;; reconciliation never overwrites Org with raw HTML.
-              (unless body-changed-p
-                (setf (org-relay-item-body saved)
-                      (org-relay-item-body remote-item)))))))))
-    (cond
-     (abort-result abort-result)
-     (t
+  (cl-block nil
+    (let* ((remote-id (org-relay-item-remote-id remote-item))
+           (tz (org-relay-vikunja-date-timezone backend))
+           (tags-changed-p (memq 'tags changed-fields))
+           (patch-fields (remq 'tags changed-fields))
+           (payload (and patch-fields
+                         (org-relay-vikunja--item->payload
+                          item patch-fields tz)))
+           (saved (org-relay-item-copy remote-item))
+           (patched-p nil))
+      (when (and payload (> (hash-table-count payload) 0))
+        (let* ((rev (org-relay-item-revision remote-item))
+               (body-changed-p (memq 'body patch-fields))
+               (headers (append
+                         (when (and (stringp rev) (not (string-empty-p rev)))
+                           (list (cons "If-Match" rev)))
+                         (when body-changed-p
+                           (list (cons "X-Vikunja-Format" "markdown")))))
+               (resp (org-relay-vikunja--request
+                      backend 'patch
+                      (format "/tasks/%s" (url-hexify-string remote-id))
+                      :headers headers
+                      :payload payload
+                      :content-type "application/merge-patch+json; charset=utf-8"
+                      :allow-statuses '(404 412)))
+               (status (plist-get resp :status)))
+          (when (= status 412) (cl-return :conflict))
+          (when (= status 404) (cl-return :not-found))
+          (setq saved (org-relay-vikunja--task->item
+                       (plist-get resp :data)
+                       (org-relay-vikunja--header
+                        (plist-get resp :headers) 'etag)
+                       tz)
+                patched-p t)
+          ;; Without `X-Vikunja-Format: markdown', PATCH returns HTML in
+          ;; `description'.  Keep REMOTE-ITEM's Markdown body so post-write
+          ;; reconciliation never overwrites Org with raw HTML.
+          (unless body-changed-p
+            (setf (org-relay-item-body saved)
+                  (org-relay-item-body remote-item)))))
       (when tags-changed-p
         (when (eq (org-relay-vikunja--sync-labels
                    backend remote-id (org-relay-item-tags item))
                   :not-found)
-          (setq abort-result :not-found)))
-      (cond
-       (abort-result abort-result)
-       ((or tags-changed-p
-            (and patched-p (null (org-relay-item-revision saved))))
-        (org-relay-backend-get backend remote-id))
-       (t saved))))))
+          (cl-return :not-found)))
+      (if (or tags-changed-p
+              (and patched-p (null (org-relay-item-revision saved))))
+          (org-relay-backend-get backend remote-id)
+        saved))))
 
 (cl-defmethod org-relay-backend-delete
     ((backend org-relay-vikunja) remote-id &optional _revision)

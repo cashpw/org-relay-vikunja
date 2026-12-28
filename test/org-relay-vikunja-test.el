@@ -56,28 +56,22 @@
           (labels nil labels-p))
   "Build a Vikunja v2 Task hash table suitable for `json-serialize'."
   (let ((ht (make-hash-table :test #'equal)))
-    (puthash "id" id ht)
-    (puthash "project_id" project-id ht)
-    (puthash "title" title ht)
-    (puthash "description" description ht)
-    (puthash "done" (if (eq done t) t :false) ht)
-    (puthash "priority" priority ht)
-    (puthash "start_date" start-date ht)
-    (puthash "due_date" due-date ht)
-    (puthash "end_date" end-date ht)
-    (puthash "labels"
-             (cond
-              ((not labels-p) :null)
-              ((eq labels :null) :null)
-              ((null labels) (vector))
-              (t (vconcat
-                  (mapcar (lambda (lbl)
-                            (let ((lht (make-hash-table :test #'equal)))
-                              (puthash "id" (car lbl) lht)
-                              (puthash "title" (cdr lbl) lht)
-                              lht))
-                          labels))))
-             ht)
+    (pcase-dolist
+        (`(,k . ,v)
+         `(("id" . ,id) ("project_id" . ,project-id) ("title" . ,title)
+           ("description" . ,description)
+           ("done" . ,(if (eq done t) t :false))
+           ("priority" . ,priority)
+           ("start_date" . ,start-date) ("due_date" . ,due-date)
+           ("end_date" . ,end-date)
+           ("labels" . ,(cond
+                         ((or (not labels-p) (eq labels :null)) :null)
+                         ((null labels) (vector))
+                         (t (vconcat
+                             (mapcar (lambda (l)
+                                       `((id . ,(car l)) (title . ,(cdr l))))
+                                     labels)))))))
+      (puthash k v ht))
     ht))
 
 (defun org-relay-vikunja-test--task-json (&rest args)
@@ -86,97 +80,71 @@
 
 (cl-defun org-relay-vikunja-test--project-obj
     (&key (id 1) (title "Inbox") (parent-project-id 0) (is-archived :false))
-  "Build a Vikunja v2 Project hash table suitable for `json-serialize'."
-  (let ((ht (make-hash-table :test #'equal)))
-    (puthash "id" id ht)
-    (puthash "title" title ht)
-    (puthash "parent_project_id" parent-project-id ht)
-    (puthash "is_archived" (if (eq is-archived t) t :false) ht)
-    ht))
+  "Build a Vikunja v2 Project alist suitable for `json-serialize'."
+  `((id . ,id)
+    (title . ,title)
+    (parent_project_id . ,parent-project-id)
+    (is_archived . ,(if (eq is-archived t) t :false))))
 
 (defun org-relay-vikunja-test--label-obj (id title)
-  "Build a Vikunja v2 Label hash table with ID and TITLE."
-  (let ((ht (make-hash-table :test #'equal)))
-    (puthash "id" id ht)
-    (puthash "title" title ht)
-    ht))
+  "Build a Vikunja v2 Label alist with ID and TITLE."
+  `((id . ,id) (title . ,title)))
 
 (cl-defun org-relay-vikunja-test--page-json
     (items &key (page 1) (per-page 50) total total-pages)
   "Serialize a Vikunja v2 paginated envelope JSON string for ITEMS."
-  (let ((ht (make-hash-table :test #'equal)))
-    (puthash "items" (vconcat items) ht)
-    (puthash "page" page ht)
-    (puthash "per_page" per-page ht)
-    (puthash "total" (or total (length items)) ht)
-    (puthash "total_pages" (or total-pages (if items 1 0)) ht)
-    (json-serialize ht)))
+  (json-serialize
+   `((items . ,(vconcat items))
+     (page . ,page)
+     (per_page . ,per-page)
+     (total . ,(or total (length items)))
+     (total_pages . ,(or total-pages (if items 1 0))))))
 
-(defun org-relay-vikunja-test--parse-url (url)
-  "Parse URL into `(PATH . QUERY-ALIST)' where QUERY-ALIST maps key to value."
-  (let* ((parsed (url-generic-parse-url url))
-         (pq (url-path-and-query parsed))
-         (path (car pq))
-         (qs (cdr pq))
-         (qpairs (when (and qs (not (string-empty-p qs)))
-                   (mapcar (lambda (pair)
-                             (cons (car pair) (cadr pair)))
-                           (url-parse-query-string qs)))))
-    (cons path qpairs)))
-
-(defun org-relay-vikunja-test--make-http (handler)
-  "Create a recording HTTP harness wrapping HANDLER.
+(cl-defun org-relay-vikunja-test--mock-backend
+    (handler &key (url "https://todo.cashpw.com/")
+             (token "test-token") (filter "done = false"))
+  "Create `(BACKEND . GET-CALLS)' wired to recording HTTP HANDLER.
 HANDLER receives `(METHOD PATH QUERY HEADERS BODY JSON)' and returns a
-response plist `(:status INT :headers ALIST :body STRING)'.
-Return `(HTTP-FN . CALLS-BOX)' where `(reverse (car CALLS-BOX))' yields
-chronological call plists compatible with `org-relay-test-calls-p'."
-  (let ((calls-box (list nil)))
+response plist `(:status INT :headers ALIST :body STRING)'.  Calling
+GET-CALLS returns chronological call plists for `org-relay-test-calls-p'."
+  (let ((calls nil))
     (cons
-     (lambda (method url headers body)
-       (let* ((pq (org-relay-vikunja-test--parse-url url))
-              (path (car pq))
-              (query (cdr pq))
-              (json (when (and (stringp body) (not (string-blank-p body)))
-                      (json-parse-string body
-                                         :object-type 'hash-table
-                                         :array-type 'list
-                                         :null-object nil
-                                         :false-object :false)))
-              (keys (when (hash-table-p json)
-                      (hash-table-keys json))))
-         (push (list :method method
-                     :url url
-                     :path path
-                     :query query
-                     :headers headers
-                     :body body
-                     :json json
-                     :json-keys keys)
-               (car calls-box))
-         (funcall handler method path query headers body json)))
-     calls-box)))
-
-(defun org-relay-vikunja-test--calls (calls-box)
-  "Return chronological call list recorded in CALLS-BOX."
-  (reverse (car calls-box)))
-
-(defun org-relay-vikunja-test--make-backend (http-fn &rest args)
-  "Create an `org-relay-vikunja' backend wired to HTTP-FN with ARGS."
-  (apply #'org-relay-vikunja-create
-         :url "https://todo.cashpw.com/"
-         :token "test-token"
-         :http-fn http-fn
-         args))
+     (org-relay-vikunja-create
+      :url url :token token :filter filter
+      :http-fn
+      (lambda (method req-url headers body)
+        (let* ((pq (url-path-and-query (url-generic-parse-url req-url)))
+               (path (car pq))
+               (qs (cdr pq))
+               (query (when (and qs (not (string-empty-p qs)))
+                        (mapcar (lambda (p) (cons (car p) (cadr p)))
+                                (url-parse-query-string qs))))
+               (json (org-relay-vikunja--parse-json body))
+               (fmt-cell (assoc "X-Vikunja-Format" headers)))
+          (push (list :method method
+                      :url req-url
+                      :path path
+                      :query query
+                      :headers headers
+                      :content-type (cdr (assoc "Content-Type" headers))
+                      :if-match (cdr (assoc "If-Match" headers))
+                      :vikunja-format (when fmt-cell
+                                        (or (cdr fmt-cell) :present-nil))
+                      :authorization (cdr (assoc "Authorization" headers))
+                      :body body
+                      :json json
+                      :json-keys (when (hash-table-p json)
+                                   (hash-table-keys json)))
+                calls)
+          (funcall handler method path query headers body json))))
+     (lambda () (reverse calls)))))
 
 ;;; Section 2: Pure wire mappers and timezone invariance
 
 (ert-deftest org-relay-vikunja-maps-recorded-task-json ()
   "Verbatim Vikunja v2.8.0 TaskReadOneBody JSON maps to canonical item fields."
-  (let* ((raw (json-parse-string org-relay-vikunja-test--recorded-task-json
-                                 :object-type 'hash-table
-                                 :array-type 'list
-                                 :null-object nil
-                                 :false-object :false))
+  (let* ((raw (org-relay-vikunja--parse-json
+               org-relay-vikunja-test--recorded-task-json))
          (item (org-relay-vikunja--task->item raw "W/\"v9\"" "UTC")))
     (should (org-relay-test-item-p item
               :remote-id "42"
@@ -251,75 +219,76 @@ chronological call plists compatible with `org-relay-test-calls-p'."
 
 (ert-deftest org-relay-vikunja-pull-paginates-three-pages-partial ()
   "Pull paginates 3 asymmetric pages (2 + 2 + 1) and returns `:partial' with filter."
-  (let* ((harness
-          (org-relay-vikunja-test--make-http
-           (lambda (_method path query _headers _body _json)
-             (should (equal path "/api/v2/tasks"))
-             (should (equal (alist-get "format" query nil nil #'equal) "markdown"))
-             (should (equal (alist-get "filter" query nil nil #'equal)
-                            "done = false"))
-             (let ((page (string-to-number
-                          (alist-get "page" query nil nil #'equal))))
-               (list :status 200
-                     :headers nil
-                     :body
-                     (pcase page
-                       (1 (org-relay-vikunja-test--page-json
-                           (list (org-relay-vikunja-test--task-obj :id 10 :title "T1")
-                                 (org-relay-vikunja-test--task-obj :id 11 :title "T2"))
-                           :page 1 :per-page 2 :total 5 :total-pages 3))
-                       (2 (org-relay-vikunja-test--page-json
-                           (list (org-relay-vikunja-test--task-obj :id 12 :title "T3")
-                                 (org-relay-vikunja-test--task-obj :id 13 :title "T4"))
-                           :page 2 :per-page 2 :total 5 :total-pages 3))
-                       (3 (org-relay-vikunja-test--page-json
-                           (list (org-relay-vikunja-test--task-obj :id 14 :title "T5"))
-                           :page 3 :per-page 2 :total 5 :total-pages 3))
-                       (_ (error "Unexpected page %S" page))))))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (res (org-relay-backend-pull backend nil)))
+  (pcase-let*
+      ((`(,backend . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (_method path query _headers _body _json)
+           (should (equal path "/api/v2/tasks"))
+           (should (equal (cdr (assoc "format" query)) "markdown"))
+           (should (equal (cdr (assoc "filter" query)) "done = false"))
+           (let ((page (string-to-number (cdr (assoc "page" query)))))
+             (list :status 200
+                   :headers nil
+                   :body
+                   (pcase page
+                     (1 (org-relay-vikunja-test--page-json
+                         (list (org-relay-vikunja-test--task-obj :id 10 :title "T1")
+                               (org-relay-vikunja-test--task-obj :id 11 :title "T2"))
+                         :page 1 :per-page 2 :total 5 :total-pages 3))
+                     (2 (org-relay-vikunja-test--page-json
+                         (list (org-relay-vikunja-test--task-obj :id 12 :title "T3")
+                               (org-relay-vikunja-test--task-obj :id 13 :title "T4"))
+                         :page 2 :per-page 2 :total 5 :total-pages 3))
+                     (3 (org-relay-vikunja-test--page-json
+                         (list (org-relay-vikunja-test--task-obj :id 14 :title "T5"))
+                         :page 3 :per-page 2 :total 5 :total-pages 3))
+                     (_ (error "Unexpected page %S" page))))))))
+       (res (org-relay-backend-pull backend nil)))
     (should (eq (plist-get res :kind) :partial))
     (should (null (plist-get res :deleted-ids)))
     (should (null (plist-get res :next-cursor)))
     (should (equal (mapcar #'org-relay-item-remote-id (plist-get res :items))
                    '("10" "11" "12" "13" "14")))
-    (should (org-relay-test-calls-p (org-relay-vikunja-test--calls (cdr harness))
+    (should (org-relay-test-calls-p (funcall calls)
               :count 3
               :sequence '(get get get)))))
 
 (ert-deftest org-relay-vikunja-pull-unfiltered-is-full-and-handles-empty ()
   "Setting `:filter nil' omits filter param, returns `:full', and stops on total_pages=0."
-  (let* ((harness
-          (org-relay-vikunja-test--make-http
-           (lambda (_method _path query _headers _body _json)
-             (should (null (assoc "filter" query)))
-             (should (equal (alist-get "format" query nil nil #'equal) "markdown"))
-             (list :status 200
-                   :headers nil
-                   :body (org-relay-vikunja-test--page-json
-                          nil :page 1 :per-page 50 :total 0 :total-pages 0)))))
-         (backend (org-relay-vikunja-test--make-backend (car harness) :filter nil))
-         (res (org-relay-backend-pull backend nil)))
+  (pcase-let*
+      ((`(,backend . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (&rest _)
+           (list :status 200
+                 :headers nil
+                 :body (org-relay-vikunja-test--page-json
+                        nil :page 1 :per-page 50 :total 0 :total-pages 0)))
+         :filter nil))
+       (res (org-relay-backend-pull backend nil)))
     (should (eq (plist-get res :kind) :full))
     (should (null (plist-get res :items)))
-    (should (org-relay-test-calls-p (org-relay-vikunja-test--calls (cdr harness))
-              :count 1))))
+    (should (org-relay-test-calls-p (funcall calls)
+              :count 1
+              :nth '(0 :method get
+                       :path "/api/v2/tasks"
+                       :query (:set (("page" . "1") ("per_page" . "50")
+                                     ("format" . "markdown"))))))))
 
 (ert-deftest org-relay-vikunja-get-extracts-etag-and-handles-404 ()
   "Get fetches `?format=markdown', extracts downcased `etag', and maps 404 to `:not-found'."
-  (let* ((harness
-          (org-relay-vikunja-test--make-http
-           (lambda (_method path query _headers _body _json)
-             (should (equal (alist-get "format" query nil nil #'equal) "markdown"))
-             (if (equal path "/api/v2/tasks/42")
-                 (list :status 200
-                       :headers '((etag . "W/\"etag-42\"")
-                                  (content-type . "application/json"))
-                       :body org-relay-vikunja-test--recorded-task-json)
-               (list :status 404 :headers nil :body "{\"message\":\"not found\"}")))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (item (org-relay-backend-get backend "42"))
-         (missing (org-relay-backend-get backend "999")))
+  (pcase-let*
+      ((`(,backend . ,_calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (_method path query _headers _body _json)
+           (should (equal (cdr (assoc "format" query)) "markdown"))
+           (if (equal path "/api/v2/tasks/42")
+               (list :status 200
+                     :headers '((etag . "W/\"etag-42\"")
+                                (content-type . "application/json"))
+                     :body org-relay-vikunja-test--recorded-task-json)
+             (list :status 404 :headers nil :body "{\"message\":\"not found\"}")))))
+       (item (org-relay-backend-get backend "42"))
+       (missing (org-relay-backend-get backend "999")))
     (should (org-relay-test-item-p item
               :remote-id "42"
               :revision "W/\"etag-42\""
@@ -330,76 +299,72 @@ chronological call plists compatible with `org-relay-test-calls-p'."
 
 (ert-deftest org-relay-vikunja-create-syncs-labels-caches-and-preserves-utf8 ()
   "Create posts to `/projects/{id}/tasks?format=markdown', creates missing labels, and caches labels."
-  (let* ((next-task-id 99)
-         (harness
-          (org-relay-vikunja-test--make-http
-           (lambda (method path query headers body json)
-             (pcase (list method path)
-               ('(post "/api/v2/projects/23/tasks")
-                (should (equal (alist-get "format" query nil nil #'equal) "markdown"))
-                (should (equal (alist-get "Content-Type" headers nil nil #'equal)
-                               "application/json; charset=utf-8"))
-                (let ((id next-task-id))
-                  (setq next-task-id (1+ next-task-id))
-                  (list :status 201
-                        :headers nil
-                        :body (org-relay-vikunja-test--task-json
-                               :id id :project-id 23
-                               :title (gethash "title" json)
-                               :description (or (gethash "description" json) "")
-                               :priority (or (gethash "priority" json) 0)
-                               :due-date (or (gethash "due_date" json)
-                                             "0001-01-01T00:00:00Z")))))
-               ('(get "/api/v2/labels")
-                (list :status 200
-                      :headers nil
-                      :body (org-relay-vikunja-test--page-json
-                             (list (org-relay-vikunja-test--label-obj 1 "work")))))
-               ('(post "/api/v2/labels")
-                (should (equal (gethash "title" json) "fresh"))
+  (pcase-let*
+      ((next-task-id 99)
+       (`(,backend . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (method path _query _headers body json)
+           (pcase (list method path)
+             ('(post "/api/v2/projects/23/tasks")
+              (let ((id next-task-id))
+                (setq next-task-id (1+ next-task-id))
                 (list :status 201
                       :headers nil
-                      :body (json-serialize
-                             (org-relay-vikunja-test--label-obj 7 "fresh"))))
-               (`(put ,(pred (string-suffix-p "/labels/bulk")))
-                (list :status 200 :headers nil :body body))
-               ('(get "/api/v2/tasks/99")
-                (list :status 200
-                      :headers '((etag . "W/\"v99\""))
                       :body (org-relay-vikunja-test--task-json
-                             :id 99 :project-id 23
-                             :title "Café review"
-                             :description "Line 1\nLine 2"
-                             :priority 4
-                             :due-date "2026-12-30T00:00:00Z"
-                             :labels '((1 . "work") (7 . "fresh")))))
-               ('(get "/api/v2/tasks/100")
-                (list :status 200
-                      :headers '((etag . "W/\"v100\""))
-                      :body (org-relay-vikunja-test--task-json
-                             :id 100 :project-id 23
-                             :title "Second task"
-                             :labels '((1 . "work") (7 . "fresh")))))
-               (_ (error "Unexpected call %S %S" method path))))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (item1 (org-relay-item-create
+                             :id id :project-id 23
+                             :title (gethash "title" json)
+                             :description (or (gethash "description" json) "")
+                             :priority (or (gethash "priority" json) 0)
+                             :due-date (or (gethash "due_date" json)
+                                           "0001-01-01T00:00:00Z")))))
+             ('(get "/api/v2/labels")
+              (list :status 200
+                    :headers nil
+                    :body (org-relay-vikunja-test--page-json
+                           (list (org-relay-vikunja-test--label-obj 1 "work")))))
+             ('(post "/api/v2/labels")
+              (should (equal (gethash "title" json) "fresh"))
+              (list :status 201
+                    :headers nil
+                    :body (json-serialize
+                           (org-relay-vikunja-test--label-obj 7 "fresh"))))
+             (`(put ,(pred (string-suffix-p "/labels/bulk")))
+              (list :status 200 :headers nil :body body))
+             ('(get "/api/v2/tasks/99")
+              (list :status 200
+                    :headers '((etag . "W/\"v99\""))
+                    :body (org-relay-vikunja-test--task-json
+                           :id 99 :project-id 23
+                           :title "Café review"
+                           :description "Line 1\nLine 2"
+                           :priority 4
+                           :due-date "2026-12-30T00:00:00Z"
+                           :labels '((1 . "work") (7 . "fresh")))))
+             ('(get "/api/v2/tasks/100")
+              (list :status 200
+                    :headers '((etag . "W/\"v100\""))
+                    :body (org-relay-vikunja-test--task-json
+                           :id 100 :project-id 23
+                           :title "Second task"
+                           :labels '((1 . "work") (7 . "fresh")))))
+             (_ (error "Unexpected call %S %S" method path))))))
+       (saved1 (org-relay-backend-create
+                backend
+                (org-relay-item-create
                  :container-id "23"
                  :title "Café review"
                  :status :open
                  :priority 4
                  :due (org-relay-test-date "2026-12-30")
                  :tags '("work" "fresh")
-                 :body "Line 1\nLine 2"))
-         (saved1 (org-relay-backend-create backend item1))
-         (saved2 (org-relay-backend-create
-                  backend
-                  (org-relay-item-create
-                   :container-id "23"
-                   :title "Second task"
-                   :status :open
-                   :tags '("work" "fresh"))))
-         (calls (org-relay-vikunja-test--calls (cdr harness)))
-         (bulk-calls (org-relay-test-calls-for calls 'put)))
+                 :body "Line 1\nLine 2")))
+       (saved2 (org-relay-backend-create
+                backend
+                (org-relay-item-create
+                 :container-id "23"
+                 :title "Second task"
+                 :status :open
+                 :tags '("work" "fresh")))))
     (should (org-relay-test-item-p saved1
               :remote-id "99"
               :revision "W/\"v99\""
@@ -412,190 +377,187 @@ chronological call plists compatible with `org-relay-test-calls-p'."
               :revision "W/\"v100\""
               :tags '("work" "fresh")))
     ;; Second create reused cached labels (only 1 GET /labels and 1 POST /labels).
-    (should (org-relay-test-calls-p calls
+    (should (org-relay-test-calls-p (funcall calls)
               :sequence '(post get post put get post put get)
               :nth '(0 :path "/api/v2/projects/23/tasks"
+                       :query (("format" . "markdown"))
+                       :content-type "application/json; charset=utf-8"
                        :body (:substr "Line 1\\nLine 2"))
               :nth '(3 :path "/api/v2/tasks/99/labels/bulk"
-                       :body "{\"labels\":[{\"id\":1},{\"id\":7}]}")))
-    (should (= (length bulk-calls) 2))))
+                       :body "{\"labels\":[{\"id\":1},{\"id\":7}]}")
+              :nth '(5 :path "/api/v2/projects/23/tasks"
+                       :query (("format" . "markdown"))
+                       :content-type "application/json; charset=utf-8")
+              :nth '(6 :path "/api/v2/tasks/100/labels/bulk"
+                       :body "{\"labels\":[{\"id\":1},{\"id\":7}]}")))))
 
 (ert-deftest org-relay-vikunja-create-without-container-signals-item-error ()
   "Create signals `org-relay-item-error' when `container-id' is nil."
-  (let* ((harness (org-relay-vikunja-test--make-http
-                   (lambda (&rest _) (error "Should not call HTTP"))))
-         (backend (org-relay-vikunja-test--make-backend (car harness))))
+  (pcase-let* ((`(,backend . ,calls)
+                (org-relay-vikunja-test--mock-backend
+                 (lambda (&rest _) (error "Should not call HTTP")))))
     (should-error
      (org-relay-backend-create backend (org-relay-item-create :title "Orphan"))
      :type 'org-relay-item-error)
-    (should (org-relay-test-calls-p (org-relay-vikunja-test--calls (cdr harness))
-              :count 0))))
+    (should (org-relay-test-calls-p (funcall calls) :count 0))))
 
 ;;; Section 5: `update' merge-patch semantics, labels, 412/404, and recurring tasks
 
 (ert-deftest org-relay-vikunja-update-title-body-sends-merge-patch-and-format-header ()
   "Updating `title' + `body' sends merge-patch Content-Type, If-Match, and X-Vikunja-Format."
-  (let* ((harness
-          (org-relay-vikunja-test--make-http
-           (lambda (method path query headers _body json)
-             (should (eq method 'patch))
-             (should (equal path "/api/v2/tasks/42"))
-             (should (null query))
-             (should (equal (alist-get "Content-Type" headers nil nil #'equal)
-                            "application/merge-patch+json; charset=utf-8"))
-             (should (equal (alist-get "If-Match" headers nil nil #'equal)
-                            "W/\"v9\""))
-             (should (equal (alist-get "X-Vikunja-Format" headers nil nil #'equal)
-                            "markdown"))
-             (list :status 200
-                   :headers '((etag . "W/\"v10\""))
-                   :body (org-relay-vikunja-test--task-json
-                          :id 42 :project-id 23
-                          :title (gethash "title" json)
-                          :description (gethash "description" json))))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (remote (org-relay-item-create
-                  :remote-id "42" :revision "W/\"v9\"" :container-id "23"
-                  :title "Old" :status :open :body "Old body"))
-         (updated (org-relay-item-create
-                   :remote-id "42" :revision "W/\"v9\"" :container-id "23"
-                   :title "New title" :status :open :body "New **md**"))
-         (saved (org-relay-backend-update backend updated remote '(title body))))
+  (pcase-let*
+      ((`(,backend . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (_method _path _query _headers _body json)
+           (list :status 200
+                 :headers '((etag . "W/\"v10\""))
+                 :body (org-relay-vikunja-test--task-json
+                        :id 42 :project-id 23
+                        :title (gethash "title" json)
+                        :description (gethash "description" json))))))
+       (remote (org-relay-item-create
+                :remote-id "42" :revision "W/\"v9\"" :container-id "23"
+                :title "Old" :status :open :body "Old body"))
+       (updated (org-relay-item-create
+                 :remote-id "42" :revision "W/\"v9\"" :container-id "23"
+                 :title "New title" :status :open :body "New **md**"))
+       (saved (org-relay-backend-update backend updated remote '(title body))))
     (should (org-relay-test-item-p saved
               :remote-id "42"
               :revision "W/\"v10\""
               :title "New title"
               :body "New **md**"))
-    (should (org-relay-test-calls-p (org-relay-vikunja-test--calls (cdr harness))
+    (should (org-relay-test-calls-p (funcall calls)
               :count 1
               :nth '(0 :method patch
+                       :path "/api/v2/tasks/42"
+                       :query nil
+                       :content-type "application/merge-patch+json; charset=utf-8"
+                       :if-match "W/\"v9\""
+                       :vikunja-format "markdown"
                        :json-keys (:set ("title" "description")))))))
 
 (ert-deftest org-relay-vikunja-update-non-body-omits-format-header-and-preserves-md ()
   "Updating `priority' + `due' omits X-Vikunja-Format and shields body from HTML response."
-  (let* ((harness
-          (org-relay-vikunja-test--make-http
-           (lambda (method path query headers _body _json)
-             (should (eq method 'patch))
-             (should (equal path "/api/v2/tasks/42"))
-             (should (null query))
-             (should (equal (alist-get "Content-Type" headers nil nil #'equal)
-                            "application/merge-patch+json; charset=utf-8"))
-             (should (equal (alist-get "If-Match" headers nil nil #'equal)
-                            "W/\"v9\""))
-             (should (null (assoc "X-Vikunja-Format" headers)))
-             ;; Simulate Vikunja returning HTML when X-Vikunja-Format is omitted.
-             (list :status 200
-                   :headers '((etag . "W/\"v10\""))
-                   :body (org-relay-vikunja-test--task-json
-                          :id 42 :project-id 23 :title "Keep"
-                          :description "<p><u>Rich HTML</u></p>"
-                          :priority 5
-                          :due-date "2026-12-31T00:00:00Z")))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (remote (org-relay-item-create
-                  :remote-id "42" :revision "W/\"v9\"" :container-id "23"
-                  :title "Keep" :status :open :priority 2
-                  :due (org-relay-test-date "2026-12-20")
-                  :body "Rich HTML"))
-         (updated (org-relay-item-create
-                   :remote-id "42" :revision "W/\"v9\"" :container-id "23"
-                   :title "Keep" :status :open :priority 5
-                   :due (org-relay-test-date "2026-12-31")
-                   :body "Rich HTML"))
-         (saved (org-relay-backend-update backend updated remote '(priority due))))
+  (pcase-let*
+      ((`(,backend . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (&rest _)
+           ;; Simulate Vikunja returning HTML when X-Vikunja-Format is omitted.
+           (list :status 200
+                 :headers '((etag . "W/\"v10\""))
+                 :body (org-relay-vikunja-test--task-json
+                        :id 42 :project-id 23 :title "Keep"
+                        :description "<p><u>Rich HTML</u></p>"
+                        :priority 5
+                        :due-date "2026-12-31T00:00:00Z")))))
+       (remote (org-relay-item-create
+                :remote-id "42" :revision "W/\"v9\"" :container-id "23"
+                :title "Keep" :status :open :priority 2
+                :due (org-relay-test-date "2026-12-20")
+                :body "Rich HTML"))
+       (updated (org-relay-item-create
+                 :remote-id "42" :revision "W/\"v9\"" :container-id "23"
+                 :title "Keep" :status :open :priority 5
+                 :due (org-relay-test-date "2026-12-31")
+                 :body "Rich HTML"))
+       (saved (org-relay-backend-update backend updated remote '(priority due))))
     (should (org-relay-test-item-p saved
               :revision "W/\"v10\""
               :priority 5
               :due (org-relay-test-date "2026-12-31")
               :body "Rich HTML"))
-    (should (org-relay-test-calls-p (org-relay-vikunja-test--calls (cdr harness))
+    (should (org-relay-test-calls-p (funcall calls)
               :count 1
               :nth '(0 :method patch
+                       :path "/api/v2/tasks/42"
+                       :query nil
+                       :content-type "application/merge-patch+json; charset=utf-8"
+                       :if-match "W/\"v9\""
+                       :vikunja-format nil
                        :json-keys (:set ("priority" "due_date")))))))
 
 (ert-deftest org-relay-vikunja-update-clears-due-moves-project-and-refreshes-missing-etag ()
   "Clearing due sends zero-time, moving project sends integer project_id, missing ETag triggers GET."
-  (let* ((harness
-          (org-relay-vikunja-test--make-http
-           (lambda (method path _query _headers _body json)
-             (pcase (list method path)
-               ('(patch "/api/v2/tasks/42")
-                (should (equal (gethash "due_date" json) "0001-01-01T00:00:00Z"))
-                (should (equal (gethash "project_id" json) 31))
-                (should (equal (gethash "priority" json) 0))
-                ;; Omit ETag header to force follow-up GET refresh.
-                (list :status 200
-                      :headers nil
-                      :body (org-relay-vikunja-test--task-json
-                             :id 42 :project-id 31 :title "Moved" :priority 0)))
-               ('(get "/api/v2/tasks/42")
-                (list :status 200
-                      :headers '((etag . "W/\"v11\""))
-                      :body (org-relay-vikunja-test--task-json
-                             :id 42 :project-id 31 :title "Moved" :priority 0)))
-               (_ (error "Unexpected call %S %S" method path))))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (remote (org-relay-item-create
-                  :remote-id "42" :revision nil :container-id "23"
-                  :title "Moved" :status :open :priority 3
-                  :due (org-relay-test-date "2026-12-20")))
-         (updated (org-relay-item-create
-                   :remote-id "42" :container-id "31"
-                   :title "Moved" :status :open :priority nil :due nil))
-         (saved (org-relay-backend-update
-                 backend updated remote '(due container-id priority))))
+  (pcase-let*
+      ((`(,backend . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (method path _query _headers _body json)
+           (pcase (list method path)
+             ('(patch "/api/v2/tasks/42")
+              (should (equal (gethash "due_date" json) "0001-01-01T00:00:00Z"))
+              (should (equal (gethash "project_id" json) 31))
+              (should (equal (gethash "priority" json) 0))
+              ;; Omit ETag header to force follow-up GET refresh.
+              (list :status 200
+                    :headers nil
+                    :body (org-relay-vikunja-test--task-json
+                           :id 42 :project-id 31 :title "Moved" :priority 0)))
+             ('(get "/api/v2/tasks/42")
+              (list :status 200
+                    :headers '((etag . "W/\"v11\""))
+                    :body (org-relay-vikunja-test--task-json
+                           :id 42 :project-id 31 :title "Moved" :priority 0)))
+             (_ (error "Unexpected call %S %S" method path))))))
+       (remote (org-relay-item-create
+                :remote-id "42" :revision nil :container-id "23"
+                :title "Moved" :status :open :priority 3
+                :due (org-relay-test-date "2026-12-20")))
+       (updated (org-relay-item-create
+                 :remote-id "42" :container-id "31"
+                 :title "Moved" :status :open :priority nil :due nil))
+       (saved (org-relay-backend-update
+               backend updated remote '(due container-id priority))))
     (should (org-relay-test-item-p saved
               :revision "W/\"v11\""
               :container-id "31"
               :priority nil
               :due nil))
-    (should (org-relay-test-calls-p (org-relay-vikunja-test--calls (cdr harness))
+    (should (org-relay-test-calls-p (funcall calls)
               :sequence '(patch get)
               :nth '(0 :json-keys (:set ("due_date" "project_id" "priority")))))))
 
 (ert-deftest org-relay-vikunja-update-tags-only-skips-patch-and-supports-clear ()
   "Tags-only update skips PATCH, uses labels/bulk, and sends empty array `[]' when clearing."
-  (let* ((current-labels '((1 . "alpha") (2 . "beta")))
-         (harness
-          (org-relay-vikunja-test--make-http
-           (lambda (method path _query _headers body _json)
-             (pcase (list method path)
-               ('(get "/api/v2/labels")
-                (list :status 200
-                      :headers nil
-                      :body (org-relay-vikunja-test--page-json
-                             (list (org-relay-vikunja-test--label-obj 1 "alpha")
-                                   (org-relay-vikunja-test--label-obj 2 "beta")))))
-               ('(put "/api/v2/tasks/42/labels/bulk")
-                (when (equal body "{\"labels\":[]}")
-                  (setq current-labels nil))
-                (list :status 200 :headers nil :body body))
-               ('(get "/api/v2/tasks/42")
-                (list :status 200
-                      :headers '((etag . "W/\"v12\""))
-                      :body (org-relay-vikunja-test--task-json
-                             :id 42 :project-id 23 :title "Tagged"
-                             :labels current-labels)))
-               (_ (error "Unexpected call %S %S" method path))))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (remote (org-relay-item-create
-                  :remote-id "42" :revision "W/\"v9\"" :container-id "23"
-                  :title "Tagged" :status :open :tags nil))
-         (with-tags (org-relay-item-create
-                     :remote-id "42" :container-id "23"
-                     :title "Tagged" :status :open :tags '("alpha" "beta")))
-         (saved1 (org-relay-backend-update backend with-tags remote '(tags)))
-         (cleared (org-relay-item-create
+  (pcase-let*
+      ((current-labels '((1 . "alpha") (2 . "beta")))
+       (`(,backend . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (method path _query _headers body _json)
+           (pcase (list method path)
+             ('(get "/api/v2/labels")
+              (list :status 200
+                    :headers nil
+                    :body (org-relay-vikunja-test--page-json
+                           (list (org-relay-vikunja-test--label-obj 1 "alpha")
+                                 (org-relay-vikunja-test--label-obj 2 "beta")))))
+             ('(put "/api/v2/tasks/42/labels/bulk")
+              (when (equal body "{\"labels\":[]}")
+                (setq current-labels nil))
+              (list :status 200 :headers nil :body body))
+             ('(get "/api/v2/tasks/42")
+              (list :status 200
+                    :headers '((etag . "W/\"v12\""))
+                    :body (org-relay-vikunja-test--task-json
+                           :id 42 :project-id 23 :title "Tagged"
+                           :labels current-labels)))
+             (_ (error "Unexpected call %S %S" method path))))))
+       (remote (org-relay-item-create
+                :remote-id "42" :revision "W/\"v9\"" :container-id "23"
+                :title "Tagged" :status :open :tags nil))
+       (with-tags (org-relay-item-create
                    :remote-id "42" :container-id "23"
-                   :title "Tagged" :status :open :tags nil))
-         (saved2 (org-relay-backend-update backend cleared saved1 '(tags)))
-         (calls (org-relay-vikunja-test--calls (cdr harness))))
+                   :title "Tagged" :status :open :tags '("alpha" "beta")))
+       (saved1 (org-relay-backend-update backend with-tags remote '(tags)))
+       (cleared (org-relay-item-create
+                 :remote-id "42" :container-id "23"
+                 :title "Tagged" :status :open :tags nil))
+       (saved2 (org-relay-backend-update backend cleared saved1 '(tags))))
     (should (org-relay-test-item-p saved1
               :revision "W/\"v12\"" :tags '("alpha" "beta")))
     (should (org-relay-test-item-p saved2
               :revision "W/\"v12\"" :tags nil))
-    (should (org-relay-test-calls-p calls
+    (should (org-relay-test-calls-p (funcall calls)
               :none '(patch)
               :sequence '(get put get put get)
               :nth '(1 :body "{\"labels\":[{\"id\":1},{\"id\":2}]}")
@@ -603,80 +565,80 @@ chronological call plists compatible with `org-relay-test-calls-p'."
 
 (ert-deftest org-relay-vikunja-update-title-and-tags-aborts-labels-on-412 ()
   "Combined `title' + `tags' update skips label writes on 412 and refreshes on 200."
-  (let* ((patch-status 412)
-         (harness
-          (org-relay-vikunja-test--make-http
-           (lambda (method path _query _headers body json)
-             (pcase (list method path)
-               ('(patch "/api/v2/tasks/42")
-                (if (= patch-status 412)
-                    (list :status 412 :headers nil
-                          :body "{\"message\":\"etag mismatch\"}")
-                  (list :status 200
-                        :headers '((etag . "W/\"v13\""))
-                        :body (org-relay-vikunja-test--task-json
-                               :id 42 :project-id 23
-                               :title (gethash "title" json)))))
-               ('(get "/api/v2/labels")
-                (list :status 200 :headers nil
-                      :body (org-relay-vikunja-test--page-json
-                             (list (org-relay-vikunja-test--label-obj 1 "ops")))))
-               ('(put "/api/v2/tasks/42/labels/bulk")
-                (list :status 200 :headers nil :body body))
-               ('(get "/api/v2/tasks/42")
+  (pcase-let*
+      ((patch-status 412)
+       (`(,backend . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (method path _query _headers body json)
+           (pcase (list method path)
+             ('(patch "/api/v2/tasks/42")
+              (if (= patch-status 412)
+                  (list :status 412 :headers nil
+                        :body "{\"message\":\"etag mismatch\"}")
                 (list :status 200
-                      :headers '((etag . "W/\"v14\""))
+                      :headers '((etag . "W/\"v13\""))
                       :body (org-relay-vikunja-test--task-json
-                             :id 42 :project-id 23 :title "Renamed"
-                             :labels '((1 . "ops")))))
-               (_ (error "Unexpected call %S %S" method path))))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (remote (org-relay-item-create
-                  :remote-id "42" :revision "W/\"v12\"" :container-id "23"
-                  :title "Old" :status :open :tags nil))
-         (updated (org-relay-item-create
-                   :remote-id "42" :container-id "23"
-                   :title "Renamed" :status :open :tags '("ops"))))
+                             :id 42 :project-id 23
+                             :title (gethash "title" json)))))
+             ('(get "/api/v2/labels")
+              (list :status 200 :headers nil
+                    :body (org-relay-vikunja-test--page-json
+                           (list (org-relay-vikunja-test--label-obj 1 "ops")))))
+             ('(put "/api/v2/tasks/42/labels/bulk")
+              (list :status 200 :headers nil :body body))
+             ('(get "/api/v2/tasks/42")
+              (list :status 200
+                    :headers '((etag . "W/\"v14\""))
+                    :body (org-relay-vikunja-test--task-json
+                           :id 42 :project-id 23 :title "Renamed"
+                           :labels '((1 . "ops")))))
+             (_ (error "Unexpected call %S %S" method path))))))
+       (remote (org-relay-item-create
+                :remote-id "42" :revision "W/\"v12\"" :container-id "23"
+                :title "Old" :status :open :tags nil))
+       (updated (org-relay-item-create
+                 :remote-id "42" :container-id "23"
+                 :title "Renamed" :status :open :tags '("ops"))))
     (should (eq (org-relay-backend-update backend updated remote '(title tags))
                 :conflict))
-    (should (org-relay-test-calls-p (org-relay-vikunja-test--calls (cdr harness))
+    (should (org-relay-test-calls-p (funcall calls)
               :count 1
               :sequence '(patch)))
     (setq patch-status 200)
     (let ((saved (org-relay-backend-update backend updated remote '(title tags))))
       (should (org-relay-test-item-p saved
                 :revision "W/\"v14\"" :title "Renamed" :tags '("ops")))
-      (should (org-relay-test-calls-p (org-relay-vikunja-test--calls (cdr harness))
+      (should (org-relay-test-calls-p (funcall calls)
                 :sequence '(patch patch get put get))))))
 
 (ert-deftest org-relay-vikunja-update-412-404-and-recurring-reset ()
   "Update maps 412 -> `:conflict', 404 -> `:not-found', and recurring done reset."
-  (let* ((mode :conflict)
-         (harness
-          (org-relay-vikunja-test--make-http
-           (lambda (_method _path _query _headers _body json)
-             (pcase mode
-               (:conflict
-                (list :status 412 :headers nil :body "{\"message\":\"etag mismatch\"}"))
-               (:not-found
-                (list :status 404 :headers nil :body "{\"message\":\"not found\"}"))
-               (:recurring
-                (should (eq (gethash "done" json) t))
-                (list :status 200
-                      :headers '((etag . "W/\"v15\""))
-                      :body (org-relay-vikunja-test--task-json
-                             :id 42 :project-id 23 :title "Water plants"
-                             :done :false
-                             :due-date "2027-01-04T00:00:00Z")))))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (remote (org-relay-item-create
-                  :remote-id "42" :revision "W/\"v9\"" :container-id "23"
-                  :title "Water plants" :status :open
-                  :due (org-relay-test-date "2026-12-28")))
-         (done-item (org-relay-item-create
-                     :remote-id "42" :container-id "23"
-                     :title "Water plants" :status :done
-                     :due (org-relay-test-date "2026-12-28"))))
+  (pcase-let*
+      ((mode :conflict)
+       (`(,backend . ,_calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (_method _path _query _headers _body json)
+           (pcase mode
+             (:conflict
+              (list :status 412 :headers nil :body "{\"message\":\"etag mismatch\"}"))
+             (:not-found
+              (list :status 404 :headers nil :body "{\"message\":\"not found\"}"))
+             (:recurring
+              (should (eq (gethash "done" json) t))
+              (list :status 200
+                    :headers '((etag . "W/\"v15\""))
+                    :body (org-relay-vikunja-test--task-json
+                           :id 42 :project-id 23 :title "Water plants"
+                           :done :false
+                           :due-date "2027-01-04T00:00:00Z")))))))
+       (remote (org-relay-item-create
+                :remote-id "42" :revision "W/\"v9\"" :container-id "23"
+                :title "Water plants" :status :open
+                :due (org-relay-test-date "2026-12-28")))
+       (done-item (org-relay-item-create
+                   :remote-id "42" :container-id "23"
+                   :title "Water plants" :status :done
+                   :due (org-relay-test-date "2026-12-28"))))
     (should (eq (org-relay-backend-update backend done-item remote '(status))
                 :conflict))
     (setq mode :not-found)
@@ -693,48 +655,47 @@ chronological call plists compatible with `org-relay-test-calls-p'."
 
 (ert-deftest org-relay-vikunja-delete-idempotent-on-204-404-410 ()
   "Delete treats 204, 404, and 410 as `:ok'."
-  (let* ((statuses (list 204 404 410))
-         (harness
-          (org-relay-vikunja-test--make-http
-           (lambda (method path _query _headers _body _json)
-             (should (eq method 'delete))
-             (should (equal path "/api/v2/tasks/42"))
-             (list :status (pop statuses) :headers nil :body ""))))
-         (backend (org-relay-vikunja-test--make-backend (car harness))))
+  (pcase-let*
+      ((statuses (list 204 404 410))
+       (`(,backend . ,_calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (method path _query _headers _body _json)
+           (should (eq method 'delete))
+           (should (equal path "/api/v2/tasks/42"))
+           (list :status (pop statuses) :headers nil :body "")))))
     (should (eq (org-relay-backend-delete backend "42") :ok))
     (should (eq (org-relay-backend-delete backend "42") :ok))
     (should (eq (org-relay-backend-delete backend "42") :ok))))
 
 (ert-deftest org-relay-vikunja-list-containers-paginates-and-maps-hierarchy ()
   "List-containers queries `is_archived=false', paginates, and maps `parent_project_id'."
-  (let* ((harness
-          (org-relay-vikunja-test--make-http
-           (lambda (method path query _headers _body _json)
-             (should (eq method 'get))
-             (should (equal path "/api/v2/projects"))
-             (should (equal (alist-get "is_archived" query nil nil #'equal) "false"))
-             (let ((page (string-to-number
-                          (alist-get "page" query nil nil #'equal))))
-               (list :status 200
-                     :headers nil
-                     :body
-                     (pcase page
-                       (1 (org-relay-vikunja-test--page-json
-                           (list (org-relay-vikunja-test--project-obj
-                                  :id 10 :title "Work" :parent-project-id 0)
-                                 (org-relay-vikunja-test--project-obj
-                                  :id 23 :title "Backend" :parent-project-id 10))
-                           :page 1 :per-page 2 :total 4 :total-pages 2))
-                       (2 (org-relay-vikunja-test--page-json
-                           (list (org-relay-vikunja-test--project-obj
-                                  :id 47 :title "API" :parent-project-id 23)
-                                 (org-relay-vikunja-test--project-obj
-                                  :id 88 :title "Old" :parent-project-id 0
-                                  :is-archived t))
-                           :page 2 :per-page 2 :total 4 :total-pages 2))
-                       (_ (error "Unexpected page %S" page))))))))
-         (backend (org-relay-vikunja-test--make-backend (car harness)))
-         (containers (org-relay-backend-list-containers backend)))
+  (pcase-let*
+      ((`(,backend . ,_calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (method path query _headers _body _json)
+           (should (eq method 'get))
+           (should (equal path "/api/v2/projects"))
+           (should (equal (cdr (assoc "is_archived" query)) "false"))
+           (let ((page (string-to-number (cdr (assoc "page" query)))))
+             (list :status 200
+                   :headers nil
+                   :body
+                   (pcase page
+                     (1 (org-relay-vikunja-test--page-json
+                         (list (org-relay-vikunja-test--project-obj
+                                :id 10 :title "Work" :parent-project-id 0)
+                               (org-relay-vikunja-test--project-obj
+                                :id 23 :title "Backend" :parent-project-id 10))
+                         :page 1 :per-page 2 :total 4 :total-pages 2))
+                     (2 (org-relay-vikunja-test--page-json
+                         (list (org-relay-vikunja-test--project-obj
+                                :id 47 :title "API" :parent-project-id 23)
+                               (org-relay-vikunja-test--project-obj
+                                :id 88 :title "Old" :parent-project-id 0
+                                :is-archived t))
+                         :page 2 :per-page 2 :total 4 :total-pages 2))
+                     (_ (error "Unexpected page %S" page))))))))
+       (containers (org-relay-backend-list-containers backend)))
     (should (equal containers
                    '((:id "10" :name "Work" :parent-id nil)
                      (:id "23" :name "Backend" :parent-id "10")
@@ -744,27 +705,24 @@ chronological call plists compatible with `org-relay-test-calls-p'."
 
 (ert-deftest org-relay-vikunja-lazy-token-and-error-classification ()
   "Lazy token sends Bearer auth without leaking secret; HTTP errors map to source/item errors."
-  (let* ((status-to-return 200)
-         (seen-auth nil)
-         (harness
-          (org-relay-vikunja-test--make-http
-           (lambda (_method _path _query headers _body _json)
-             (setq seen-auth (alist-get "Authorization" headers nil nil #'equal))
-             (if (= status-to-return 200)
-                 (list :status 200 :headers nil
-                       :body (org-relay-vikunja-test--task-json :id 42 :title "Ok"))
-               (list :status status-to-return :headers nil
-                     :body "{\"message\":\"rejected\"}")))))
-         (process-environment
-          (cons "ORG_RELAY_VIKUNJA_TEST_SECRET=top-secret-xyz"
-                process-environment))
-         (backend (org-relay-vikunja-create
-                   :url "https://todo.cashpw.com"
-                   :token (lambda () (getenv "ORG_RELAY_VIKUNJA_TEST_SECRET"))
-                   :http-fn (car harness))))
+  (pcase-let*
+      ((status-to-return 200)
+       (process-environment
+        (cons "ORG_RELAY_VIKUNJA_TEST_SECRET=top-secret-xyz"
+              process-environment))
+       (`(,backend . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (&rest _)
+           (if (= status-to-return 200)
+               (list :status 200 :headers nil
+                     :body (org-relay-vikunja-test--task-json :id 42 :title "Ok"))
+             (list :status status-to-return :headers nil
+                   :body "{\"message\":\"rejected\"}")))
+         :token (lambda () (getenv "ORG_RELAY_VIKUNJA_TEST_SECRET")))))
     (should-not (string-search "top-secret-xyz" (prin1-to-string backend)))
     (should (org-relay-item-p (org-relay-backend-get backend "42")))
-    (should (equal seen-auth "Bearer top-secret-xyz"))
+    (should (org-relay-test-calls-p (funcall calls)
+              :nth '(0 :authorization "Bearer top-secret-xyz")))
     (dolist (code '(401 403 429 500))
       (setq status-to-return code)
       (let ((err (should-error (org-relay-backend-get backend "42")
@@ -780,39 +738,39 @@ chronological call plists compatible with `org-relay-test-calls-p'."
 
 (ert-deftest org-relay-vikunja-e2e-sync-import-push-and-noop ()
   "End-to-end sync imports nested project task, pushes priority+body edit, then stays noop."
-  (let* ((server-task (org-relay-vikunja-test--task-obj
-                       :id 42 :project-id 23 :title "Ship v2 plugin"
-                       :description "Initial notes" :priority 2
-                       :due-date "2026-12-28T00:00:00Z"
-                       :labels '((1 . "backend"))))
-         (server-etag "W/\"e1\"")
-         (harness
-          (org-relay-vikunja-test--make-http
-           (lambda (method path _query _headers _body json)
-             (pcase (list method path)
-               ('(get "/api/v2/projects")
-                (list :status 200 :headers nil
-                      :body (org-relay-vikunja-test--page-json
-                             (list (org-relay-vikunja-test--project-obj
-                                    :id 10 :title "Work" :parent-project-id 0)
-                                   (org-relay-vikunja-test--project-obj
-                                    :id 23 :title "Backend" :parent-project-id 10)))))
-               ('(get "/api/v2/tasks")
-                (list :status 200 :headers nil
-                      :body (org-relay-vikunja-test--page-json
-                             (list server-task))))
-               ('(get "/api/v2/tasks/42")
-                (list :status 200
-                      :headers (list (cons 'etag server-etag))
-                      :body (json-serialize server-task)))
-               ('(patch "/api/v2/tasks/42")
-                (maphash (lambda (k v) (puthash k v server-task)) json)
-                (setq server-etag "W/\"e2\"")
-                (list :status 200
-                      :headers (list (cons 'etag server-etag))
-                      :body (json-serialize server-task)))
-               (_ (error "Unexpected call %S %S" method path))))))
-         (vikunja-be (org-relay-vikunja-test--make-backend (car harness))))
+  (pcase-let*
+      ((server-task (org-relay-vikunja-test--task-obj
+                     :id 42 :project-id 23 :title "Ship v2 plugin"
+                     :description "Initial notes" :priority 2
+                     :due-date "2026-12-28T00:00:00Z"
+                     :labels '((1 . "backend"))))
+       (server-etag "W/\"e1\"")
+       (`(,vikunja-be . ,calls)
+        (org-relay-vikunja-test--mock-backend
+         (lambda (method path _query _headers _body json)
+           (pcase (list method path)
+             ('(get "/api/v2/projects")
+              (list :status 200 :headers nil
+                    :body (org-relay-vikunja-test--page-json
+                           (list (org-relay-vikunja-test--project-obj
+                                  :id 10 :title "Work" :parent-project-id 0)
+                                 (org-relay-vikunja-test--project-obj
+                                  :id 23 :title "Backend" :parent-project-id 10)))))
+             ('(get "/api/v2/tasks")
+              (list :status 200 :headers nil
+                    :body (org-relay-vikunja-test--page-json
+                           (list server-task))))
+             ('(get "/api/v2/tasks/42")
+              (list :status 200
+                    :headers (list (cons 'etag server-etag))
+                    :body (json-serialize server-task)))
+             ('(patch "/api/v2/tasks/42")
+              (maphash (lambda (k v) (puthash k v server-task)) json)
+              (setq server-etag "W/\"e2\"")
+              (list :status 200
+                    :headers (list (cons 'etag server-etag))
+                    :body (json-serialize server-task)))
+             (_ (error "Unexpected call %S %S" method path)))))))
     (org-relay-test-with-scenario
         (:files '(("inbox.org" ""))
          :source-name 'vikunja
@@ -856,18 +814,13 @@ chronological call plists compatible with `org-relay-test-calls-p'."
                     :applied-count 1))
           (should (equal (gethash "priority" server-task) 4))
           (should (equal (gethash "description" server-task) "Updated notes"))
-          (let* ((patches (org-relay-test-calls-for
-                           (org-relay-vikunja-test--calls (cdr harness)) 'patch))
-                 (p0 (car patches))
-                 (p0-headers (plist-get p0 :headers)))
-            (should (org-relay-test-calls-p patches
-                      :count 1
-                      :nth '(0 :path "/api/v2/tasks/42"
-                               :json-keys (:set ("priority" "description")))))
-            (should (equal (alist-get "Content-Type" p0-headers nil nil #'equal)
-                           "application/merge-patch+json; charset=utf-8"))
-            (should (equal (alist-get "X-Vikunja-Format" p0-headers nil nil #'equal)
-                           "markdown"))))
+          (should (org-relay-test-calls-p
+                   (org-relay-test-calls-for (funcall calls) 'patch)
+                   :count 1
+                   :nth '(0 :path "/api/v2/tasks/42"
+                            :content-type "application/merge-patch+json; charset=utf-8"
+                            :vikunja-format "markdown"
+                            :json-keys (:set ("priority" "description"))))))
         ;; Single-item edit (title only): GET supplies ETag, PATCH sends If-Match
         ;; and omits X-Vikunja-Format since body is untouched.
         (with-current-buffer (find-file-noselect inbox)
@@ -881,16 +834,13 @@ chronological call plists compatible with `org-relay-test-calls-p'."
                       :op-counts '(:update 1)
                       :applied-count 1)))
           (save-buffer))
-        (let* ((patches (org-relay-test-calls-for
-                         (org-relay-vikunja-test--calls (cdr harness)) 'patch))
-               (p1-headers (plist-get (nth 1 patches) :headers)))
-          (should (org-relay-test-calls-p patches
-                    :count 2
-                    :nth '(1 :path "/api/v2/tasks/42"
-                             :json-keys (:set ("title")))))
-          (should (equal (alist-get "If-Match" p1-headers nil nil #'equal)
-                         "W/\"e2\""))
-          (should (null (assoc "X-Vikunja-Format" p1-headers))))
+        (should (org-relay-test-calls-p
+                 (org-relay-test-calls-for (funcall calls) 'patch)
+                 :count 2
+                 :nth '(1 :path "/api/v2/tasks/42"
+                          :if-match "W/\"e2\""
+                          :vikunja-format nil
+                          :json-keys (:set ("title")))))
         ;; Final batch sync: clean noop with zero additional PATCH calls.
         (let ((r3 (org-relay-sync-source 'vikunja)))
           (should (org-relay-test-report-p r3
@@ -898,10 +848,9 @@ chronological call plists compatible with `org-relay-test-calls-p'."
                     :clean t
                     :op-counts '(:noop 1)
                     :applied-count 0))
-          (should (= (length (org-relay-test-calls-for
-                              (org-relay-vikunja-test--calls (cdr harness))
-                              'patch))
-                     2)))))))
+          (should (org-relay-test-calls-p
+                   (org-relay-test-calls-for (funcall calls) 'patch)
+                   :count 2)))))))
 
 ;;; Section 8: Gated real-`plz' adapter tests
 

@@ -46,7 +46,7 @@ PACKAGE_LINT_EVAL = \
                          file (nth 0 err) (nth 1 err) (nth 2 err) (nth 3 err))))))) \
       (kill-emacs (if ok 0 1))))
 
-.PHONY: test lint check clean
+.PHONY: test compile checkdoc package-lint lint check clean
 
 test:
 	$(EMACS) --batch -Q -L "$(ORG_RELAY_DIR)" -L "$(ORG_RELAY_DIR)/test" \
@@ -54,13 +54,17 @@ test:
 	  -l org-relay-vikunja-test \
 	  --eval '(ert-run-tests-batch-and-exit $(SELECTOR))'
 
-lint: clean
+compile: clean
 	$(EMACS) --batch -Q -L "$(ORG_RELAY_DIR)" -L "$(ORG_RELAY_DIR)/test" \
 	  $(PLZ_FLAGS) -L . -L test \
 	  --eval '(setq byte-compile-error-on-warn t)' \
 	  -f batch-byte-compile $(SRC) $(TEST_SRC)
 	@rm -f *.elc test/*.elc
+
+checkdoc:
 	$(EMACS) --batch -Q --eval '$(CHECKDOC_EVAL)'
+
+package-lint:
 	@if [ -n "$(PACKAGE_LINT_DIR)" ]; then \
 	  $(EMACS) --batch -Q -L "$(ORG_RELAY_DIR)" $(PLZ_FLAGS) \
 	    -L "$(PACKAGE_LINT_DIR)" -l package -l package-lint \
@@ -68,6 +72,8 @@ lint: clean
 	else \
 	  echo "Skipping package-lint (set PACKAGE_LINT_DIR=/path/to/package-lint to run)."; \
 	fi
+
+lint: compile checkdoc package-lint
 
 check: lint test
 

@@ -97,6 +97,10 @@ them with `:priority ((5 . 0) (4 . 1) (3 . 2) (2 . 3) (1 . 4))`.
   for each sync run and creating missing labels automatically
 - `org-relay-backend-list-containers` queries non-archived projects and skips
   Vikunja's saved filters, which use negative IDs
+- Async read methods (`org-relay-backend-list-containers-async`,
+  `org-relay-backend-pull-async`, `org-relay-backend-get-async`) execute via
+  non-blocking `plz` with 5s connect / 30s request timeouts and per-run token
+  caching outside the backend struct
 
 ## Development
 

@@ -50,11 +50,25 @@
 
 ;;; Section 1: Constants and backend struct
 
+(defconst org-relay-vikunja--connect-timeout 5
+  "TCP/TLS connect timeout in seconds passed to `plz'.")
+
+(defconst org-relay-vikunja--http-timeout 30
+  "Maximum HTTP request duration in seconds passed to `plz'.")
+
 (defconst org-relay-vikunja--per-page 50
   "Page size sent in `per_page' pagination queries.")
 
 (defconst org-relay-vikunja--max-pages 1000
   "Safety cap on pagination iterations per request sequence.")
+
+(defvar org-relay-vikunja--run-tokens
+  (make-hash-table :test #'eq :weakness 'key)
+  "Run-scoped cache mapping `org-relay-vikunja' backends to resolved tokens.
+Entries hold `:pending' between `org-relay-backend-begin-run' and the
+first token resolution, or a trimmed token string until
+`org-relay-backend-end-run'.  Stored outside the struct so
+`prin1-to-string' never leaks resolved secrets.")
 
 (defconst org-relay-vikunja--zero-time "0001-01-01T00:00:00Z"
   "Go zero-time sentinel Vikunja uses to represent and clear unset dates.")
@@ -85,19 +99,22 @@
   filter
   date-timezone
   http-fn
+  async-http-fn
   label-cache)
 
 (cl-defun org-relay-vikunja-create
     (&key url token (filter "done = false") (date-timezone "UTC")
-          (http-fn #'org-relay-vikunja--plz-request))
+          (http-fn #'org-relay-vikunja--plz-request)
+          async-http-fn)
   "Create a Vikunja v2 `org-relay-vikunja' backend.
 URL is the instance base URL (for example \"https://todo.example.com\").
 TOKEN is an API token string or a zero-argument function returning one.
 FILTER is an optional Vikunja task filter expression (default
 \"done = false\", yielding `:partial' pulls; pass nil for `:full').
 DATE-TIMEZONE is the timezone used to map date-only timestamps at
-00:00:00 (default \"UTC\").  HTTP-FN overrides the transport adapter
-for testing."
+00:00:00 (default \"UTC\").  HTTP-FN overrides the synchronous
+transport adapter for testing.  ASYNC-HTTP-FN optionally overrides
+the asynchronous transport adapter for testing."
   (unless (and (stringp url) (not (string-blank-p url)))
     (error "Option `:url' must be a non-empty string"))
   (unless (or (functionp token)
@@ -105,12 +122,15 @@ for testing."
     (error "Option `:token' must be a non-empty string or 0-arg function"))
   (unless (functionp http-fn)
     (error "Option `:http-fn' must be a function"))
+  (unless (or (null async-http-fn) (functionp async-http-fn))
+    (error "Option `:async-http-fn' must be nil or a function"))
   (org-relay-vikunja--make
    :url (string-trim-right (string-trim url) "/+")
    :token token
    :filter filter
    :date-timezone (or date-timezone "UTC")
    :http-fn http-fn
+   :async-http-fn async-http-fn
    :label-cache nil))
 
 ;;; Section 2: Pure date and timezone helpers
@@ -267,54 +287,244 @@ DATE-TIMEZONE formats date values."
 
 ;;; Section 4: HTTP transport, pagination, and label synchronization
 
+(defun org-relay-vikunja--plz-args (headers body &rest extra)
+  "Build keyword argument list for `plz' from HEADERS, BODY, and EXTRA."
+  (append (list :headers headers
+                :as 'response
+                :connect-timeout org-relay-vikunja--connect-timeout
+                :timeout org-relay-vikunja--http-timeout
+                :noquery t)
+          (when body
+            (let ((bytes (if (multibyte-string-p body)
+                             (encode-coding-string body 'utf-8)
+                           body)))
+              (list :body bytes :body-type 'binary)))
+          extra))
+
+(defun org-relay-vikunja--transport-error-data (method url msg &optional curl-err)
+  "Build `org-relay-source-error' data for a transport failure.
+METHOD and URL identify the request; MSG summarizes the failure;
+optional CURL-ERR holds the `(CODE . TEXT)' pair from `plz'."
+  (list 'org-relay-source-error
+        (format "Vikunja HTTP transport error (%s %s): %s"
+                (upcase (symbol-name method)) url msg)
+        :reason :transport
+        :method method
+        :url url
+        :curl-error curl-err))
+
+(defun org-relay-vikunja--plz-error->error-data (method url err-obj)
+  "Build `org-relay-source-error' data from `plz-error' ERR-OBJ.
+METHOD and URL identify the request."
+  (let* ((curl-err (and err-obj (plz-error-curl-error err-obj)))
+         (msg (or (and curl-err
+                       (format "curl error %s: %s"
+                               (car curl-err) (cdr curl-err)))
+                  (and err-obj (plz-error-message err-obj))
+                  "plz transport error")))
+    (org-relay-vikunja--transport-error-data method url msg curl-err)))
+
 (defun org-relay-vikunja--plz-request (method url headers body)
   "Execute synchronous HTTP METHOD to URL via `plz'.
 HEADERS is an alist of request headers.  BODY is nil or a string
 encoded to UTF-8 bytes and sent with `:body-type' set to `binary'.
 Return `(:status INT :headers ALIST :body STRING)' or signal
-`org-relay-source-error' on curl transport failure."
+`org-relay-source-error' on transport failure."
   (unless (or (fboundp 'plz) (require 'plz nil t))
     (signal 'org-relay-source-error
             (list "Package `plz' is required for `org-relay-vikunja' HTTP calls"
                   :reason :missing-dependency)))
-  (let ((args (list :headers headers :as 'response :then 'sync)))
-    (when body
-      (let ((bytes (if (multibyte-string-p body)
-                       (encode-coding-string body 'utf-8)
-                     body)))
-        (setq args (append args (list :body bytes :body-type 'binary)))))
-    (let ((resp
-           (condition-case err
-               (apply #'plz method url args)
-             (plz-error
-              (let ((err-obj (cl-find-if #'plz-error-p (cdr err))))
-                (or (and err-obj (plz-error-response err-obj))
-                    (let* ((curl-err (and err-obj (plz-error-curl-error err-obj)))
-                           (msg (or (and curl-err
-                                         (format "curl error %s: %s"
-                                                 (car curl-err) (cdr curl-err)))
-                                    (and err-obj (plz-error-message err-obj))
-                                    (error-message-string err))))
-                      (signal 'org-relay-source-error
-                              (list (format "Vikunja HTTP transport error (%s %s): %s"
-                                            (upcase (symbol-name method)) url msg)
-                                    :reason :transport
-                                    :method method
-                                    :url url
-                                    :curl-error curl-err)))))))))
-      (list :status (plz-response-status resp)
-            :headers (plz-response-headers resp)
-            :body (plz-response-body resp)))))
+  (let* ((args (org-relay-vikunja--plz-args headers body :then 'sync))
+         (resp
+          (condition-case err
+              (apply #'plz method url args)
+            (plz-error
+             (let ((err-obj (cl-find-if #'plz-error-p (cdr err))))
+               (or (and err-obj (plz-error-response err-obj))
+                   (let ((data (org-relay-vikunja--plz-error->error-data
+                                method url err-obj)))
+                     (signal (car data) (cdr data))))))
+            (org-relay-error
+             (signal (car err) (cdr err)))
+            (error
+             ;; Never echo raw error args: `plz' generic errors include the
+             ;; request plist containing the `Authorization' header.
+             (let ((data (org-relay-vikunja--transport-error-data
+                          method url
+                          (format "unexpected transport failure (%s)"
+                                  (car err)))))
+               (signal (car data) (cdr data)))))))
+    (list :status (plz-response-status resp)
+          :headers (plz-response-headers resp)
+          :body (plz-response-body resp))))
+
+(defun org-relay-vikunja--plz-request-async
+    (method url headers body on-success on-error)
+  "Execute asynchronous HTTP METHOD to URL via `plz'.
+HEADERS is an alist of request headers.  BODY is nil or a string
+encoded to UTF-8 bytes and sent with `:body-type' set to `binary'.
+Invoke ON-SUCCESS with `(:status INT :headers ALIST :body STRING)' or
+ON-ERROR with `org-relay-source-error' error data.  Return a
+zero-argument cancel thunk or nil."
+  (if (not (or (fboundp 'plz) (require 'plz nil t)))
+      (progn
+        (funcall on-error
+                 (list 'org-relay-source-error
+                       "Package `plz' is required for `org-relay-vikunja' HTTP calls"
+                       :reason :missing-dependency))
+        nil)
+    (let ((cancelled nil)
+          (settled nil)
+          (proc nil))
+      (cl-labels
+          ((deliver-response (resp)
+             (unless (or cancelled settled)
+               (setq settled t)
+               (funcall on-success
+                        (list :status (plz-response-status resp)
+                              :headers (plz-response-headers resp)
+                              :body (plz-response-body resp)))))
+           (deliver-plz-error (plz-err)
+             (unless (or cancelled settled)
+               (let ((resp (and (plz-error-p plz-err)
+                                (plz-error-response plz-err))))
+                 (if resp
+                     (deliver-response resp)
+                   (setq settled t)
+                   (funcall on-error
+                            (org-relay-vikunja--plz-error->error-data
+                             method url plz-err)))))))
+        (let ((args (org-relay-vikunja--plz-args
+                     headers body
+                     :then (lambda (resp)
+                             (if (plz-error-p resp)
+                                 (deliver-plz-error resp)
+                               (deliver-response resp)))
+                     :else #'deliver-plz-error)))
+          (condition-case err
+              (setq proc (apply #'plz method url args))
+            (plz-error
+             (when settled
+               (signal (car err) (cdr err)))
+             (deliver-plz-error (cl-find-if #'plz-error-p (cdr err))))
+            (org-relay-error
+             (when settled
+               (signal (car err) (cdr err)))
+             (setq settled t)
+             (funcall on-error err))
+            (error
+             (when settled
+               (signal (car err) (cdr err)))
+             (setq settled t)
+             (funcall on-error
+                      (org-relay-vikunja--transport-error-data
+                       method url
+                       (format "unexpected transport failure (%s)"
+                               (car err))))))))
+      (unless settled
+        (lambda ()
+          (unless (or cancelled settled)
+            (setq cancelled t)
+            (when (and (processp proc) (process-live-p proc))
+              (let ((pbuf (process-buffer proc)))
+                (set-process-sentinel proc #'ignore)
+                (delete-process proc)
+                (when (buffer-live-p pbuf)
+                  (let (kill-buffer-query-functions)
+                    (kill-buffer pbuf)))))))))))
 
 (defun org-relay-vikunja--resolve-token (backend)
-  "Return trimmed bearer token string for BACKEND."
-  (let* ((raw (org-relay-vikunja-token backend))
-         (tok (if (functionp raw) (funcall raw) raw)))
-    (unless (and (stringp tok) (not (string-blank-p tok)))
-      (signal 'org-relay-source-error
-              (list "Vikunja API token is missing or empty"
-                    :reason :missing-token)))
-    (string-trim tok)))
+  "Return trimmed bearer token string for BACKEND.
+Reuses the per-run cached token while `org-relay-backend-begin-run'
+is active, wraps token thunk errors into `org-relay-source-error'
+without echoing secrets, and rejects empty or CR/LF tokens."
+  (let ((cached (gethash backend org-relay-vikunja--run-tokens)))
+    (if (stringp cached)
+        cached
+      (let* ((raw (org-relay-vikunja-token backend))
+             (tok (if (functionp raw)
+                      (condition-case err
+                          (funcall raw)
+                        (org-relay-source-error
+                         (signal (car err) (cdr err)))
+                        (error
+                         (signal
+                          'org-relay-source-error
+                          (list (format "Vikunja API token resolution failed (%s)"
+                                        (car err))
+                                :reason :missing-token))))
+                    raw)))
+        (unless (and (stringp tok) (not (string-blank-p tok)))
+          (signal 'org-relay-source-error
+                  (list "Vikunja API token is missing or empty"
+                        :reason :missing-token)))
+        (let ((trimmed (string-trim tok)))
+          (when (string-match-p "[\r\n]" trimmed)
+            (signal 'org-relay-source-error
+                    (list "Vikunja API token contains invalid newline characters"
+                          :reason :invalid-token)))
+          (when (eq cached :pending)
+            (puthash backend trimmed org-relay-vikunja--run-tokens))
+          trimmed)))))
+
+(defmacro org-relay-vikunja--with-run-token-scope (backend &rest body)
+  "Run BODY with run-scoped token caching on BACKEND if not already active."
+  (declare (indent 1))
+  (let ((be (make-symbol "backend"))
+        (own (make-symbol "own-run")))
+    `(let* ((,be ,backend)
+            (,own (null (gethash ,be org-relay-vikunja--run-tokens))))
+       (when ,own
+         (org-relay-backend-begin-run ,be))
+       (unwind-protect
+           (progn ,@body)
+         (when ,own
+           (org-relay-backend-end-run ,be))))))
+
+(defun org-relay-vikunja--run-async-with-token-scope
+    (backend start-fn on-success on-error)
+  "Run async START-FN on BACKEND inside a standalone token scope when needed.
+START-FN receives `(WRAP-OK WRAP-ERR)' and returns a cancel thunk or
+nil.  ON-SUCCESS and ON-ERROR receive the final result or error after
+cleaning up any owned run scope."
+  (let* ((own (null (gethash backend org-relay-vikunja--run-tokens)))
+         (settled nil)
+         (inner-cancel nil))
+    (cl-flet
+        ((end-if-owned ()
+           (when own
+             (setq own nil)
+             (org-relay-backend-end-run backend))))
+      (when own
+        (org-relay-backend-begin-run backend))
+      (let ((started nil))
+        (unwind-protect
+            (progn
+              (setq inner-cancel
+                    (funcall
+                     start-fn
+                     (lambda (val)
+                       (unless settled
+                         (setq settled t)
+                         (end-if-owned)
+                         (funcall on-success val)))
+                     (lambda (err)
+                       (unless settled
+                         (setq settled t)
+                         (end-if-owned)
+                         (funcall on-error err)))))
+              (setq started t))
+          (unless started
+            (setq settled t)
+            (end-if-owned))))
+      (unless settled
+        (lambda ()
+          (unless settled
+            (setq settled t)
+            (unwind-protect
+                (when (functionp inner-cancel)
+                  (funcall inner-cancel))
+              (end-if-owned))))))))
 
 (defun org-relay-vikunja--header (headers name)
   "Look up header NAME (a downcased symbol such as `etag') in HEADERS."
@@ -349,15 +559,21 @@ Return `(:status INT :headers ALIST :body STRING)' or signal
         (substring trimmed 0 (min (length trimmed) 200))))
      (t "No error details"))))
 
-(cl-defun org-relay-vikunja--request
-    (backend method path &key query headers payload content-type allow-statuses)
-  "Send an authenticated API v2 request on BACKEND.
-METHOD is an HTTP verb symbol; PATH starts with \"/\".  QUERY is a
-list of `(KEY VALUE)' lists for `url-build-query-string'.  HEADERS
-are extra request headers.  PAYLOAD is an Elisp JSON object serialized
-with `json-serialize' using CONTENT-TYPE (default JSON UTF-8).
-ALLOW-STATUSES lists non-2xx status codes returned directly instead of
-signaling."
+(defun org-relay-vikunja--http-status-reason (status)
+  "Map HTTP STATUS code to canonical `org-relay' error `:reason'."
+  (pcase status
+    (401 :auth)
+    (403 :forbidden)
+    (429 :rate-limited)
+    ((or 400 422) :validation)
+    ((and (pred integerp) (guard (<= 500 status 599))) :server-error)
+    (_ :http-error)))
+
+(defun org-relay-vikunja--prepare-request
+    (backend path query headers payload content-type)
+  "Build `(URL REQ-HEADERS BODY)' for BACKEND request to PATH.
+QUERY, HEADERS, PAYLOAD, and CONTENT-TYPE match
+`org-relay-vikunja--request'."
   (let* ((base (concat (org-relay-vikunja-url backend) "/api/v2" path))
          (qs (when query (url-build-query-string query)))
          (url (if (and qs (not (string-empty-p qs)))
@@ -372,12 +588,17 @@ signaling."
                     (list (cons "Content-Type"
                                 (or content-type
                                     "application/json; charset=utf-8"))))
-                  headers))
-         (resp (funcall (org-relay-vikunja-http-fn backend)
-                        method url req-headers body))
-         (status (plist-get resp :status))
-         (resp-headers (plist-get resp :headers))
-         (resp-body (plist-get resp :body)))
+                  headers)))
+    (list url req-headers body)))
+
+(defun org-relay-vikunja--handle-response (method path resp allow-statuses)
+  "Classify HTTP response RESP for METHOD on PATH honoring ALLOW-STATUSES.
+Return `(:status INT :headers ALIST :body STRING :data PARSED)' on
+allowed or 2xx responses, or signal `org-relay-item-error' /
+`org-relay-source-error' with a canonical `:reason'."
+  (let ((status (plist-get resp :status))
+        (resp-headers (plist-get resp :headers))
+        (resp-body (plist-get resp :body)))
     (cond
      ((and (integerp status) (memq status allow-statuses))
       (list :status status :headers resp-headers :body resp-body :data nil))
@@ -394,10 +615,109 @@ signaling."
               (list (format "Vikunja HTTP error %S on %s %s: %s"
                             status (upcase (symbol-name method)) path
                             (org-relay-vikunja--extract-error-message resp-body))
+                    :reason (org-relay-vikunja--http-status-reason status)
                     :status status
                     :method method
                     :path path
                     :body resp-body))))))
+
+(cl-defun org-relay-vikunja--request
+    (backend method path &key query headers payload content-type allow-statuses)
+  "Send an authenticated API v2 request on BACKEND.
+METHOD is an HTTP verb symbol; PATH starts with \"/\".  QUERY is a
+list of `(KEY VALUE)' lists for `url-build-query-string'.  HEADERS
+are extra request headers.  PAYLOAD is an Elisp JSON object serialized
+with `json-serialize' using CONTENT-TYPE (default JSON UTF-8).
+ALLOW-STATUSES lists non-2xx status codes returned directly instead of
+signaling."
+  (pcase-let* ((`(,url ,req-headers ,body)
+                (org-relay-vikunja--prepare-request
+                 backend path query headers payload content-type))
+               (resp (funcall (org-relay-vikunja-http-fn backend)
+                              method url req-headers body)))
+    (org-relay-vikunja--handle-response method path resp allow-statuses)))
+
+(cl-defun org-relay-vikunja--request-async
+    (backend method path
+             &key query headers payload content-type allow-statuses
+             on-success on-error)
+  "Send an asynchronous authenticated API v2 request on BACKEND.
+METHOD, PATH, QUERY, HEADERS, PAYLOAD, CONTENT-TYPE, and
+ALLOW-STATUSES match `org-relay-vikunja--request'.  Invoke ON-SUCCESS
+with the classified response plist or ON-ERROR with error data.
+Return a zero-argument cancel thunk or nil."
+  (let ((prepared nil)
+        (prep-err nil))
+    (condition-case err
+        (setq prepared (org-relay-vikunja--prepare-request
+                        backend path query headers payload content-type))
+      (error (setq prep-err err)))
+    (if prep-err
+        (progn
+          (funcall on-error prep-err)
+          nil)
+      (pcase-let* ((`(,url ,req-headers ,body) prepared)
+                   (async-fn (org-relay-vikunja-async-http-fn backend))
+                   (http-fn (org-relay-vikunja-http-fn backend))
+                   (handle-ok
+                    (lambda (resp)
+                      (let ((classified nil)
+                            (cls-err nil))
+                        (condition-case err
+                            (setq classified
+                                  (org-relay-vikunja--handle-response
+                                   method path resp allow-statuses))
+                          (error (setq cls-err err)))
+                        (if cls-err
+                            (funcall on-error cls-err)
+                          (funcall on-success classified))))))
+        (cond
+         (async-fn
+          (let ((cancelled nil)
+                (settled nil)
+                (launch-err nil)
+                (inner-cancel nil))
+            (condition-case err
+                (setq inner-cancel
+                      (funcall async-fn method url req-headers body
+                               (lambda (resp)
+                                 (unless (or cancelled settled)
+                                   (setq settled t)
+                                   (funcall handle-ok resp)))
+                               (lambda (err-data)
+                                 (unless (or cancelled settled)
+                                   (setq settled t)
+                                   (funcall on-error err-data)))))
+              (error
+               (if settled
+                   (signal (car err) (cdr err))
+                 (setq settled t
+                       launch-err err))))
+            (cond
+             (launch-err
+              (funcall on-error launch-err)
+              nil)
+             (settled nil)
+             (t
+              (lambda ()
+                (unless (or cancelled settled)
+                  (setq cancelled t)
+                  (when (functionp inner-cancel)
+                    (funcall inner-cancel))))))))
+         ((eq http-fn #'org-relay-vikunja--plz-request)
+          (org-relay-vikunja--plz-request-async
+           method url req-headers body handle-ok on-error))
+         (t
+          ;; Clean fallback for backends configured with a custom sync `:http-fn'.
+          (let ((resp nil)
+                (call-err nil))
+            (condition-case err
+                (setq resp (funcall http-fn method url req-headers body))
+              (error (setq call-err err)))
+            (if call-err
+                (funcall on-error call-err)
+              (funcall handle-ok resp)))
+          nil))))))
 
 (defun org-relay-vikunja--paginate (backend path &optional query)
   "Fetch all pages from Vikunja v2 paginated endpoint PATH on BACKEND.
@@ -432,6 +752,96 @@ QUERY is appended to pagination parameters on every page request."
             (setq done t)
           (setq page (1+ page)))))
     (nreverse all-items)))
+
+(defun org-relay-vikunja--paginate-async
+    (backend path query on-success on-error)
+  "Asynchronously fetch all pages from Vikunja endpoint PATH on BACKEND.
+QUERY is appended to pagination parameters on every page request.
+Invoke ON-SUCCESS with all concatenated items or ON-ERROR with error
+data.  Uses an iterative trampoline so synchronous mock callbacks run
+in constant stack space.  Return a zero-argument cancel thunk or nil."
+  (let ((page 1)
+        (all-items nil)
+        (done nil)
+        (cancelled nil)
+        (current-cancel nil)
+        (in-step nil)
+        (pending-next nil))
+    (cl-labels
+        ((step ()
+           (if in-step
+               (setq pending-next t)
+             (setq in-step t
+                   pending-next t)
+             (unwind-protect
+                 (while (and pending-next (not done) (not cancelled))
+                   (setq pending-next nil)
+                   (if (> page org-relay-vikunja--max-pages)
+                       (progn
+                         (setq done t
+                               current-cancel nil)
+                         (funcall
+                          on-error
+                          (list 'org-relay-source-error
+                                (format "Vikunja pagination exceeded %d pages on %s"
+                                        org-relay-vikunja--max-pages path)
+                                :reason :pagination-limit
+                                :path path)))
+                     (let ((step-done nil)
+                           (cur-page page))
+                       (let ((c (org-relay-vikunja--request-async
+                                 backend 'get path
+                                 :query (append
+                                         (list (list "page"
+                                                     (number-to-string cur-page))
+                                               (list "per_page"
+                                                     (number-to-string
+                                                      org-relay-vikunja--per-page)))
+                                         query)
+                                 :on-success
+                                 (lambda (resp)
+                                   (unless (or cancelled done step-done)
+                                     (setq step-done t
+                                           current-cancel nil)
+                                     (let* ((data (plist-get resp :data))
+                                            (items (cond
+                                                    ((hash-table-p data)
+                                                     (gethash "items" data))
+                                                    ((listp data) data)))
+                                            (total-pages
+                                             (if (hash-table-p data)
+                                                 (or (gethash "total_pages" data) 1)
+                                               cur-page)))
+                                       (dolist (it items)
+                                         (push it all-items))
+                                       (if (>= cur-page total-pages)
+                                           (progn
+                                             (setq done t)
+                                             (funcall on-success
+                                                      (nreverse all-items)))
+                                         (setq page (1+ cur-page))
+                                         (step)))))
+                                 :on-error
+                                 (lambda (err)
+                                   (unless (or cancelled done step-done)
+                                     (setq step-done t
+                                           done t
+                                           current-cancel nil)
+                                     (funcall on-error err))))))
+                         (cond
+                          ((or done step-done) nil)
+                          (cancelled (when (functionp c) (funcall c)))
+                          (t (setq current-cancel c)))))))
+               (setq in-step nil)))))
+      (step)
+      (unless done
+        (lambda ()
+          (unless (or cancelled done)
+            (setq cancelled t)
+            (let ((c current-cancel))
+              (setq current-cancel nil)
+              (when (functionp c)
+                (funcall c)))))))))
 
 (defun org-relay-vikunja--ensure-label-cache (backend)
   "Return BACKEND's label title-to-ID hash table, fetching it if uncached."
@@ -490,37 +900,127 @@ missing labels via `POST /api/v2/labels', and writes via
 
 ;;; Section 5: `org-relay-backend' protocol methods
 
+(defun org-relay-vikunja--tasks->pull-result (raw-tasks has-filter tz)
+  "Build a pull result plist from RAW-TASKS using HAS-FILTER and TZ."
+  (list :kind (if has-filter :partial :full)
+        :items (mapcar (lambda (task)
+                         (org-relay-vikunja--task->item task nil tz))
+                       raw-tasks)
+        :deleted-ids nil
+        :next-cursor nil))
+
+(defun org-relay-vikunja--get-response->item (resp tz)
+  "Convert a `/tasks/{id}' response plist RESP into an item or `:not-found'.
+TZ is the backend's date timezone."
+  (if (= (plist-get resp :status) 404)
+      :not-found
+    (org-relay-vikunja--task->item
+     (plist-get resp :data)
+     (org-relay-vikunja--header (plist-get resp :headers) 'etag)
+     tz)))
+
+(defun org-relay-vikunja--projects->containers (projects)
+  "Convert parsed Vikunja PROJECTS list into container plists.
+Skips archived projects and negative-ID saved-filter pseudo-projects."
+  (let ((containers nil))
+    (dolist (proj projects)
+      (when (and (hash-table-p proj)
+                 (not (eq (gethash "is_archived" proj) t)))
+        (let ((id (gethash "id" proj))
+              (title (or (gethash "title" proj) ""))
+              (parent-id (gethash "parent_project_id" proj)))
+          (when (and (integerp id) (> id 0))
+            (push (list :id (number-to-string id)
+                        :name title
+                        :parent-id (when (and (integerp parent-id)
+                                              (> parent-id 0))
+                                     (number-to-string parent-id)))
+                  containers)))))
+    (nreverse containers)))
+
+(cl-defmethod org-relay-backend-begin-run ((backend org-relay-vikunja))
+  "Arm run-scoped token caching for Vikunja BACKEND."
+  (puthash backend :pending org-relay-vikunja--run-tokens)
+  nil)
+
+(cl-defmethod org-relay-backend-end-run ((backend org-relay-vikunja))
+  "Clear run-scoped token cache for Vikunja BACKEND."
+  (remhash backend org-relay-vikunja--run-tokens)
+  nil)
+
 (cl-defmethod org-relay-backend-pull ((backend org-relay-vikunja) _cursor)
   "Pull tasks from Vikunja BACKEND using `/api/v2/tasks'."
+  (org-relay-vikunja--with-run-token-scope backend
+    (setf (org-relay-vikunja-label-cache backend) nil)
+    (let* ((filter (org-relay-vikunja-filter backend))
+           (has-filter (and (stringp filter) (not (string-blank-p filter))))
+           (tz (org-relay-vikunja-date-timezone backend))
+           (query (append '(("format" "markdown"))
+                          (when has-filter (list (list "filter" filter)))))
+           (raw-tasks (org-relay-vikunja--paginate backend "/tasks" query)))
+      (org-relay-vikunja--tasks->pull-result raw-tasks has-filter tz))))
+
+(cl-defmethod org-relay-backend-pull-async
+    ((backend org-relay-vikunja) _cursor on-success on-error)
+  "Asynchronously pull tasks from Vikunja BACKEND using `/api/v2/tasks'.
+Invoke ON-SUCCESS with the pull result plist or ON-ERROR with error
+data.  Return a zero-argument cancel thunk or nil."
   (setf (org-relay-vikunja-label-cache backend) nil)
   (let* ((filter (org-relay-vikunja-filter backend))
          (has-filter (and (stringp filter) (not (string-blank-p filter))))
          (tz (org-relay-vikunja-date-timezone backend))
          (query (append '(("format" "markdown"))
-                        (when has-filter (list (list "filter" filter)))))
-         (raw-tasks (org-relay-vikunja--paginate backend "/tasks" query))
-         (items (mapcar (lambda (task)
-                          (org-relay-vikunja--task->item task nil tz))
-                        raw-tasks)))
-    (list :kind (if has-filter :partial :full)
-          :items items
-          :deleted-ids nil
-          :next-cursor nil)))
+                        (when has-filter (list (list "filter" filter))))))
+    (org-relay-vikunja--run-async-with-token-scope
+     backend
+     (lambda (ok err)
+       (org-relay-vikunja--paginate-async
+        backend "/tasks" query
+        (lambda (raw-tasks)
+          (let ((result nil)
+                (map-err nil))
+            (condition-case e
+                (setq result (org-relay-vikunja--tasks->pull-result
+                              raw-tasks has-filter tz))
+              (error (setq map-err e)))
+            (if map-err
+                (funcall err map-err)
+              (funcall ok result))))
+        err))
+     on-success on-error)))
 
 (cl-defmethod org-relay-backend-get ((backend org-relay-vikunja) remote-id)
   "Fetch one task REMOTE-ID from Vikunja BACKEND with Markdown and ETag."
-  (let* ((resp (org-relay-vikunja--request
-                backend 'get
-                (format "/tasks/%s" (url-hexify-string remote-id))
-                :query '(("format" "markdown"))
-                :allow-statuses '(404)))
-         (status (plist-get resp :status)))
-    (if (= status 404)
-        :not-found
-      (org-relay-vikunja--task->item
-       (plist-get resp :data)
-       (org-relay-vikunja--header (plist-get resp :headers) 'etag)
-       (org-relay-vikunja-date-timezone backend)))))
+  (let ((resp (org-relay-vikunja--request
+               backend 'get
+               (format "/tasks/%s" (url-hexify-string remote-id))
+               :query '(("format" "markdown"))
+               :allow-statuses '(404))))
+    (org-relay-vikunja--get-response->item
+     resp (org-relay-vikunja-date-timezone backend))))
+
+(cl-defmethod org-relay-backend-get-async
+    ((backend org-relay-vikunja) remote-id on-success on-error)
+  "Asynchronously fetch task REMOTE-ID from Vikunja BACKEND.
+Invoke ON-SUCCESS with an `org-relay-item' or `:not-found', or
+ON-ERROR with error data.  Return a zero-argument cancel thunk or nil."
+  (let ((tz (org-relay-vikunja-date-timezone backend)))
+    (org-relay-vikunja--request-async
+     backend 'get
+     (format "/tasks/%s" (url-hexify-string remote-id))
+     :query '(("format" "markdown"))
+     :allow-statuses '(404)
+     :on-success
+     (lambda (resp)
+       (let ((item nil)
+             (map-err nil))
+         (condition-case e
+             (setq item (org-relay-vikunja--get-response->item resp tz))
+           (error (setq map-err e)))
+         (if map-err
+             (funcall on-error map-err)
+           (funcall on-success item))))
+     :on-error on-error)))
 
 (cl-defmethod org-relay-backend-create ((backend org-relay-vikunja) item)
   "Create ITEM in Vikunja BACKEND under ITEM's `container-id'."
@@ -614,23 +1114,33 @@ missing labels via `POST /api/v2/labels', and writes via
 
 (cl-defmethod org-relay-backend-list-containers ((backend org-relay-vikunja))
   "List active non-archived Vikunja projects on BACKEND as container plists."
-  (let ((projects (org-relay-vikunja--paginate
-                   backend "/projects" '(("is_archived" "false"))))
-        (containers nil))
-    (dolist (proj projects)
-      (when (and (hash-table-p proj)
-                 (not (eq (gethash "is_archived" proj) t)))
-        (let ((id (gethash "id" proj))
-              (title (or (gethash "title" proj) ""))
-              (parent-id (gethash "parent_project_id" proj)))
-          (when (and (integerp id) (> id 0))
-            (push (list :id (number-to-string id)
-                        :name title
-                        :parent-id (when (and (integerp parent-id)
-                                              (> parent-id 0))
-                                     (number-to-string parent-id)))
-                  containers)))))
-    (nreverse containers)))
+  (org-relay-vikunja--with-run-token-scope backend
+    (org-relay-vikunja--projects->containers
+     (org-relay-vikunja--paginate
+      backend "/projects" '(("is_archived" "false"))))))
+
+(cl-defmethod org-relay-backend-list-containers-async
+    ((backend org-relay-vikunja) on-success on-error)
+  "Asynchronously list active non-archived Vikunja projects on BACKEND.
+Invoke ON-SUCCESS with container plists or ON-ERROR with error data.
+Return a zero-argument cancel thunk or nil."
+  (org-relay-vikunja--run-async-with-token-scope
+   backend
+   (lambda (ok err)
+     (org-relay-vikunja--paginate-async
+      backend "/projects" '(("is_archived" "false"))
+      (lambda (projects)
+        (let ((containers nil)
+              (map-err nil))
+          (condition-case e
+              (setq containers
+                    (org-relay-vikunja--projects->containers projects))
+            (error (setq map-err e)))
+          (if map-err
+              (funcall err map-err)
+            (funcall ok containers))))
+      err))
+   on-success on-error))
 
 (provide 'org-relay-vikunja)
 
